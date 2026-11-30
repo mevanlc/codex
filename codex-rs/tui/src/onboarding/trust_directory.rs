@@ -3,6 +3,8 @@
 use std::path::Path;
 use std::path::PathBuf;
 
+use codex_utils_path_uri::LegacyAppPathString;
+use codex_utils_path_uri::PathConvention;
 use crossterm::event::KeyEvent;
 use crossterm::event::KeyEventKind;
 use ratatui::buffer::Buffer;
@@ -51,6 +53,19 @@ pub(crate) enum TrustCancelAction {
 pub enum TrustDirectorySelection {
     Trust,
     Quit,
+}
+
+fn trust_paths_match(cwd: &Path, trust_target: &Path) -> bool {
+    // The app server may use a different path convention than the TUI host.
+    let to_windows_path_uri = |path: &Path| {
+        LegacyAppPathString::from_string(path.to_str()?)
+            .to_path_uri(PathConvention::Windows)
+            .ok()
+    };
+    cwd == trust_target
+        || to_windows_path_uri(cwd)
+            .zip(to_windows_path_uri(trust_target))
+            .is_some_and(|(cwd, trust_target)| cwd == trust_target)
 }
 
 impl WidgetRef for &TrustDirectoryWidget {
@@ -141,8 +156,9 @@ impl WidgetRef for &TrustDirectoryWidget {
         ));
         children.push((1, RenderableItem::Borrowed(&"")));
 
+        let show_git_root = !self.restricted && !trust_paths_match(&self.cwd, &self.trust_target);
         #[allow(clippy::disallowed_methods)]
-        let git_root_warning = (!self.restricted && self.cwd != self.trust_target).then(|| {
+        let git_root_warning = show_git_root.then(|| {
             Paragraph::new(
                 "Note: You’re in a subdirectory of a Git project. Trusting will apply to the repository root:",
             )
@@ -354,6 +370,37 @@ mod tests {
             .expect("draw");
 
         insta::assert_snapshot!(terminal.backend());
+    }
+
+    #[test]
+    fn repository_root_warning_respects_path_convention() {
+        for (cwd, trust_target, shows_warning) in [
+            (r"C:\Users\Alice\Project", r"c:\users\alice\project", false),
+            (
+                r"C:\Users\Alice\Project\nested",
+                r"c:\users\alice\project",
+                true,
+            ),
+            ("/workspace/Project", "/workspace/project", true),
+        ] {
+            let widget = TrustDirectoryWidget {
+                cwd: PathBuf::from(cwd),
+                trust_target: PathBuf::from(trust_target),
+                ..widget(/*error*/ None)
+            };
+            let mut terminal =
+                Terminal::new(VT100Backend::new(/*width*/ 70, /*height*/ 18)).expect("terminal");
+            terminal
+                .draw(|frame| (&widget).render_ref(frame.area(), frame.buffer_mut()))
+                .expect("draw");
+            let rendered = terminal.backend().to_string();
+            assert!(rendered.contains(cwd));
+            assert_eq!(
+                rendered.contains("subdirectory of a Git project"),
+                shows_warning
+            );
+            assert_eq!(rendered.contains(trust_target), shows_warning);
+        }
     }
 
     #[test]
