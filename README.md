@@ -102,10 +102,12 @@ the installer never prunes them automatically or changes your configuration.
 
 Every archive contains `codex-package.json`, `bin/codex`,
 `bin/codex-code-mode-host`, `bin/codex-exec-server`, `codex-path/rg`, and the
-applicable sandbox resources
-(with `.exe` suffixes on Windows). Android ripgrep is built for Android without
-Termux library dependencies; Android does not include Linux bwrap. Keep this
-whole directory together: extracting just the binaries loses required resources.
+applicable sandbox resources (with `.exe` suffixes on Windows). macOS, Linux,
+and Windows release archives also include `codex-voice-host` and its native
+runtime for `/voice`. Voice requires macOS 14 or newer on Mac and glibc on
+Linux. Android archives omit voice and Linux bwrap and ship ripgrep built
+without Termux library dependencies. Keep the whole package directory together
+so Codex can find its resources.
 
 - Android: `codex-aarch64-linux-android.tar.zst`
 - Linux: `codex-{x86_64,aarch64}-unknown-linux-musl.tar.zst`

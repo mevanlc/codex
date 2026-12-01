@@ -204,6 +204,8 @@ jobs:
 
       - name: Build package directory
         shell: bash
+        env:
+          STABLE_GIT_COMMIT: ${{ github.sha }}
         run: |
           set -euo pipefail
           target="${{ matrix.target }}"
@@ -243,25 +245,12 @@ jobs:
         shell: bash
         run: '"dist/codex-${{ matrix.target }}/bin/codex" --version'
 
-      - name: Archive package
-        shell: bash
-        env:
-          ARCHIVE_PATH: dist/${{ matrix.archive }}
-          PACKAGE_DIR: dist/codex-${{ matrix.target }}
-        run: |
-          set -euo pipefail
-          PYTHONPATH=scripts python - <<'PY'
-          import os
-          from pathlib import Path
-
-          from codex_package.archive import write_archive
-
-          write_archive(
-              Path(os.environ["PACKAGE_DIR"]),
-              Path(os.environ["ARCHIVE_PATH"]),
-              force=True,
-          )
-          PY
+      - uses: ./.github/actions/package-fork-voice
+        with:
+          target: ${{ matrix.target }}
+          package-dir: dist/codex-${{ matrix.target }}
+          archive: dist/${{ matrix.archive }}
+          version: ${{ needs.metadata.outputs.version }}
 
       - name: Test package installation
         shell: bash
@@ -271,6 +260,9 @@ jobs:
           rm -rf "$home"
           HOME="$home" "dist/codex-fork-installer-${{ matrix.target }}" --archive "dist/${{ matrix.archive }}"
           "$home/.local/bin/codex" --version
+          helper="$home/.local/share/mevanlc-codex/packages/cli/current/codex-resources/voice/bin/codex-voice-host"
+          voice_commit=$("$helper" --build-commit)
+          test "$voice_commit" = "$GITHUB_SHA"
 
       - name: Upload package
         uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f # v7.0.0
@@ -386,13 +378,14 @@ jobs:
 
       - name: Build package
         shell: pwsh
+        env:
+          STABLE_GIT_COMMIT: ${{ github.sha }}
         run: |
           python scripts/build_codex_package.py `
             --target "${{ matrix.target }}" `
             --variant codex `
             --cargo-profile release `
             --package-dir "dist/codex-${{ matrix.target }}" `
-            --archive-output "dist/${{ matrix.archive }}" `
             --force
 
       - name: Smoke test package
@@ -410,7 +403,7 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw "Installer build failed with exit code $LASTEXITCODE" }
           Copy-Item (Join-Path $env:CARGO_TARGET_DIR "${{ matrix.target }}/release/codex-fork-installer.exe") "dist/codex-fork-installer-${{ matrix.target }}.exe"
 
-      - name: Test native package installation
+      - name: Test native package paths
         shell: pwsh
         run: |
           if (Get-Command cargo-nextest -ErrorAction SilentlyContinue) {
@@ -419,6 +412,17 @@ jobs:
             cargo test --manifest-path codex-rs/Cargo.toml -p codex-utils-home-dir --lib
           }
           if ($LASTEXITCODE -ne 0) { throw "Package path tests failed" }
+
+      - uses: ./.github/actions/package-fork-voice
+        with:
+          target: ${{ matrix.target }}
+          package-dir: dist/codex-${{ matrix.target }}
+          archive: dist/${{ matrix.archive }}
+          version: ${{ needs.metadata.outputs.version }}
+
+      - name: Test native package installation
+        shell: pwsh
+        run: |
           # Spaces, cmd metacharacters, and non-ASCII names exercise both launchers.
           $installHome = Join-Path $env:RUNNER_TEMP "installer home & 100% café 測試"
           New-Item -ItemType Directory -Force -Path $installHome | Out-Null
@@ -430,6 +434,9 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw "codex.cmd --version failed with exit code $LASTEXITCODE" }
           & "$env:ProgramFiles/Git/bin/bash.exe" (Join-Path $bin "codex").Replace('\', '/') --version
           if ($LASTEXITCODE -ne 0) { throw "Bash launcher --version failed with exit code $LASTEXITCODE" }
+          $helper = Join-Path $installHome '.local/share/mevanlc-codex/packages/cli/current/codex-resources/voice/bin/codex-voice-host.exe'
+          $voiceCommit = & $helper --build-commit
+          if ($LASTEXITCODE -ne 0 -or $voiceCommit -ne $env:GITHUB_SHA) { throw "Packaged voice host build commit mismatch" }
 
       - name: Upload package
         uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f # v7.0.0

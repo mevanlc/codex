@@ -64,14 +64,23 @@ def assemble(
     if release_version is None:
         if not metadata["version"].endswith(f"+{commit}"):
             raise ValueError("package version does not match the declared build")
-    elif (
-        not re.fullmatch(
-            r"[0-9]+\.[0-9]+\.[0-9]+(?:-alpha(?:\.[0-9]+){0,2}|-beta(?:\.[0-9]+)?)?",
-            release_version,
+    else:
+        # A fork's Git abbreviation can exceed seven characters when a shorter
+        # prefix would be ambiguous.
+        base, _, short_commit = release_version.rpartition("-")
+        version = (
+            base
+            if len(short_commit) >= 7 and commit.startswith(short_commit)
+            else release_version
         )
-        or metadata["version"] != release_version
-    ):
-        raise ValueError("package version does not match the release")
+        if (
+            not re.fullmatch(
+                r"[0-9]+\.[0-9]+\.[0-9]+(?:-alpha(?:\.[0-9]+){0,2}|-beta(?:\.[0-9]+)?)?",
+                version,
+            )
+            or metadata["version"] != release_version
+        ):
+            raise ValueError("package version does not match the release")
     if (package / "codex-resources/voice").exists():
         raise ValueError("input already contains voice resources")
     for path in package.rglob("*"):

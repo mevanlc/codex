@@ -1,0 +1,44 @@
+name: Package fork CLI with voice
+description: Build a matching native voice host and runtime and archive the complete fork CLI package.
+inputs:
+  target:
+    description: Rust target triple of the CLI package
+    required: true
+  package-dir:
+    description: Staged CLI package directory with its final binaries
+    required: true
+  archive:
+    description: Output package archive path
+    required: true
+  version:
+    description: Version stamped in the fork package
+    required: true
+runs:
+  using: composite
+  steps:
+    - uses: ./.github/actions/prepare-bazel-ci
+      if: runner.os != 'Windows'
+      with:
+        target: ${{ inputs.target }}
+        cache-scope: fork-release-voice
+    # Keep the fork's hosted Windows runners independent of Dev Drive setup.
+    - uses: bazel-contrib/setup-bazel@c5acdfb288317d0b5c0bbd7a396a3dc868bb0f86 # 0.19.0
+      if: runner.os == 'Windows'
+      with:
+        bazelisk-version: 1.30.0
+        output-base: ${{ runner.temp }}/bazel-voice
+        repository-cache: "true"
+    - uses: ./.github/actions/setup-bazel-windows
+      if: runner.os == 'Windows'
+      with:
+        target: ${{ inputs.target }}
+    - name: Build and package the native voice host and runtime
+      shell: bash
+      env:
+        APP_TARGET: ${{ inputs.target }}
+        PACKAGE_DIR: ${{ inputs.package-dir }}
+        ARCHIVE_PATH: ${{ inputs.archive }}
+        VERSION: ${{ inputs.version }}
+        STABLE_GIT_COMMIT: ${{ github.sha }}
+        BAZEL_OUTPUT_BASE: ${{ runner.os == 'Windows' && format('{0}/bazel-voice', runner.temp) || env.BAZEL_OUTPUT_BASE }}
+      run: bash .github/scripts/package-fork-voice.sh

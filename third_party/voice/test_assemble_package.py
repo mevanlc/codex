@@ -224,6 +224,47 @@ class AssembleTests(unittest.TestCase):
                 release_version="0.154.0-alpha.8",
             )
 
+    def test_fork_release_version_requires_matching_commit_prefix(self):
+        target = "aarch64-apple-darwin"
+        runtime, receipt = self.make_runtime(target, "plugins/libgst{}.dylib")
+        self.commit = receipt["sourceCommit"]
+        staged = self.root / "staged"
+        stage(runtime, staged, target)
+        seal(staged, target)
+        self.metadata["target"] = target
+        for suffix_length in (7, 8):
+            version = f"0.171.0-alpha.8-{self.commit[:suffix_length]}"
+            self.metadata["version"] = version
+            (self.package / "codex-package.json").write_text(json.dumps(self.metadata))
+            output = self.root / f"fork-{suffix_length}"
+            assemble(
+                self.package,
+                self.helper,
+                target,
+                self.commit,
+                output,
+                runtime=staged,
+                release_version=version,
+            )
+            manifest = json.loads(
+                (output / "codex-resources/voice/manifest.json").read_text()
+            )
+            self.assertEqual(manifest["appVersion"], version)
+
+        version = "0.171.0-deadbee"
+        self.metadata["version"] = version
+        (self.package / "codex-package.json").write_text(json.dumps(self.metadata))
+        with self.assertRaisesRegex(ValueError, "package version"):
+            assemble(
+                self.package,
+                self.helper,
+                target,
+                self.commit,
+                self.output,
+                runtime=staged,
+                release_version=version,
+            )
+
     def test_alpha_receipt_requires_matching_signed_hashes(self):
         target = "x86_64-apple-darwin"
         runtime, _ = self.make_runtime(target, "plugins/libgst{}.dylib")
