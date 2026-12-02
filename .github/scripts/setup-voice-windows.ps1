@@ -40,7 +40,21 @@ $Inputs = @(
 )
 foreach ($InputFile in $Inputs) {
     $Destination = Join-Path $Root $InputFile.file
-    Invoke-WebRequest -Uri $InputFile.url -OutFile $Destination
+    for ($Attempt = 1; $Attempt -le 3; $Attempt++) {
+        $Uri = [uri]$InputFile.url
+        if ($Attempt -gt 1 -and $Uri.Host -eq "github.com") {
+            # Fetch a fresh redirect if the cached signed asset URL expired.
+            $Uri = "$($Uri.AbsoluteUri)?retry=$([guid]::NewGuid().ToString('N'))"
+        }
+        Write-Host "Downloading $($InputFile.file) (attempt $Attempt of 3)"
+        try {
+            Invoke-WebRequest -Uri $Uri -OutFile $Destination
+            break
+        } catch {
+            if ($Attempt -eq 3) { throw }
+            Start-Sleep -Seconds (2 * $Attempt)
+        }
+    }
     $Actual = (Get-FileHash -Path $Destination -Algorithm $InputFile.algorithm).Hash.ToLowerInvariant()
     if ($Actual -ne $InputFile.digest) { throw "Build input digest mismatch: $($InputFile.file)" }
 }
