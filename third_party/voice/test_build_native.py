@@ -435,7 +435,8 @@ class NativeBuildTests(unittest.TestCase):
         for architecture, flag in (("x86_64", "-m64"), ("aarch64", "-marm64")):
             with self.subTest(architecture=architecture):
                 self.args.target = f"{architecture}-pc-windows-msvc"
-                self.args.output = self.root / architecture
+                self.args.output = self.root / "RUNNER~1" / architecture
+                self.args.output.parent.mkdir(exist_ok=True)
                 with (
                     patch("build_native.platform.system", return_value="Windows"),
                     patch("build_native.platform.machine", return_value=architecture),
@@ -497,8 +498,11 @@ class NativeBuildTests(unittest.TestCase):
                 )
                 expected = {
                     **build.environment,
-                    "CC": f"/cygdrive/d/msvcc.sh {flag}",
-                    "CXX": f"/cygdrive/d/msvcc.sh {flag}",
+                    "PATH": os.pathsep.join(
+                        (str(build.sources["libffi"]), build.environment["PATH"])
+                    ),
+                    "CC": f"msvcc.sh {flag}",
+                    "CXX": f"msvcc.sh {flag}",
                     "AR": "/usr/share/automake-1.18/ar-lib lib",
                     "RANLIB": ":",
                     "LD": "link",
@@ -515,6 +519,7 @@ class NativeBuildTests(unittest.TestCase):
                     kwargs,
                     {"cwd": build.output / "build/libffi", "environment": expected},
                 )
+                self.assertEqual(calls["libffi-build"][1]["environment"], expected)
                 self.assertEqual(calls["libffi-install"][1]["environment"], expected)
                 if platform.system() == "Windows":
                     cygwin = os.environ.get("VOICE_CYGWIN_ROOT")

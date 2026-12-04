@@ -371,7 +371,10 @@ class NativeBuild:
         environment = self.environment.copy()
         configure_options = []
         if self.windows:
-            wrapper = shlex.quote(self.posix_path(self.sources["libffi"] / "msvcc.sh"))
+            # Autoconf treats quotes embedded in CC and CXX as literal characters.
+            environment["PATH"] = os.pathsep.join(
+                (str(self.sources["libffi"]), environment["PATH"])
+            )
             architecture = (
                 "-m64" if self.args.target.startswith("x86_64-") else "-marm64"
             )
@@ -392,8 +395,8 @@ class NativeBuild:
             ).strip()
             environment.update(
                 {
-                    "CC": f"{wrapper} {architecture}",
-                    "CXX": f"{wrapper} {architecture}",
+                    "CC": f"msvcc.sh {architecture}",
+                    "CXX": f"msvcc.sh {architecture}",
                     "AR": f"{shlex.quote(automake + '/ar-lib')} lib",
                     "RANLIB": ":",
                     "LD": "link",
