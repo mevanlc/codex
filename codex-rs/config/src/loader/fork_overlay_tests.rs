@@ -1,5 +1,7 @@
+use super::test_support::TestFileSystem;
 use super::*;
 use pretty_assertions::assert_eq;
+use tempfile::tempdir;
 
 #[tokio::test]
 async fn overlay_is_optional_and_preserves_shared_profile_and_cli_layers() -> io::Result<()> {
@@ -69,7 +71,7 @@ async fn overlay_is_optional_and_preserves_shared_profile_and_cli_layers() -> io
         TomlValue::from("15")
     );
     let cwd = AbsolutePathBuf::from_absolute_path(home.path())?;
-    let local = super::super::local::load_local_config_layers_with_overrides(
+    let local = super::local::load_local_config_layers_with_overrides(
         &TestFileSystem,
         home.path(),
         &cwd,

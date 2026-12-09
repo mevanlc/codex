@@ -270,8 +270,8 @@ codex resume --last --x-no-mcp
 `false` and forces `orchestrator.mcp.enabled = false`. This includes servers from
 config, plugins, extensions, and selected execution environments, including
 registrations added during config reloads. It leaves saved configuration untouched.
-Interactive launches use an embedded backend; the flag cannot be combined with
-`--remote` or `codex agents`.
+Interactive launches use an embedded backend. Use the flag with local sessions.
+It is incompatible with `--remote`, `--cloud`, and `codex agents`.
 
 ### Retracting a pending steer
 

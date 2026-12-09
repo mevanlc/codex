@@ -182,6 +182,15 @@ async fn run_with_http(
                 if restore_release.is_some() {
                     return Ok(());
                 }
+                match crate::update_policy::allowed(daemon).await {
+                    Ok(false) => return Ok(()),
+                    Err(_) => {
+                        daemon.diagnostic(format_args!("warning: daemon update policy is unavailable; retrying"));
+                        next_check = Instant::now() + Duration::from_secs(60);
+                        continue;
+                    }
+                    Ok(true) => {}
+                }
                 match UpdaterSettings::load(&daemon.settings_file).await {
                     Ok(settings) if !settings.auto_update_enabled => return Ok(()),
                     Err(_) => {
@@ -322,6 +331,7 @@ async fn update_once(
     terminate: &mut Signal,
     trigger: UpdateTrigger<'_>,
 ) -> Result<(UpdateLoopControl, Option<RestartIfRunningOutcome>)> {
+    crate::update_policy::ensure_allowed(daemon).await?;
     if trigger == UpdateTrigger::Scheduled
         && !UpdaterSettings::load(&daemon.settings_file)
             .await?
@@ -378,6 +388,7 @@ async fn update_once(
             .tempdir()
             .context("failed to stage the standalone Codex updater")?;
         let installer = crate::fork_installer::write_installer(directory.path(), &installer)?;
+        crate::update_policy::ensure_allowed(daemon).await?;
         let started = std::time::Instant::now();
         #[cfg(unix)]
         if matches!(

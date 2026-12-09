@@ -557,7 +557,6 @@ impl Renderable for StatusLineSetupView {
 mod tests {
     use super::*;
     use crate::app_event_sender::AppEventSender;
-    use crate::bottom_pane::multi_select_picker::MultiSelectState;
     use crate::bottom_pane::multi_select_picker::tests::render_lines as render_picker_lines;
     use insta::assert_snapshot;
     use pretty_assertions::assert_eq;
@@ -861,87 +860,7 @@ mod tests {
     }
 
     #[test]
-    fn preview_uses_runtime_values() {
-        let preview_data = StatusSurfacePreviewData::from_iter([
-            (
-                StatusLineItem::ModelName.preview_item(),
-                "gpt-5".to_string(),
-            ),
-            (
-                StatusLineItem::CurrentDir.preview_item(),
-                "/repo".to_string(),
-            ),
-        ]);
-        let items = [
-            MultiSelectItem {
-                id: StatusLineItem::ModelName.to_string(),
-                name: String::new(),
-                description: None,
-                state: MultiSelectState::On,
-                ..Default::default()
-            },
-            MultiSelectItem {
-                id: StatusLineItem::CurrentDir.to_string(),
-                name: String::new(),
-                description: None,
-                state: MultiSelectState::On,
-                ..Default::default()
-            },
-        ];
-
-        assert_eq!(
-            line_text(
-                preview_data.status_line_for_items(
-                    items
-                        .iter()
-                        .filter_map(|item| item.id.parse::<StatusLineItem>().ok()),
-                    /*truncatable*/ &BTreeSet::new(),
-                    /*use_theme_colors*/ true,
-                )
-            ),
-            Some("gpt-5 · /repo".to_string())
-        );
-    }
-
-    #[test]
-    fn preview_uses_placeholders_when_runtime_values_are_missing() {
-        let preview_data = StatusSurfacePreviewData::from_iter([(
-            StatusSurfacePreviewItem::Model,
-            "gpt-5".to_string(),
-        )]);
-        let items = [
-            MultiSelectItem {
-                id: StatusLineItem::ModelName.to_string(),
-                name: String::new(),
-                description: None,
-                state: MultiSelectState::On,
-                ..Default::default()
-            },
-            MultiSelectItem {
-                id: StatusLineItem::GitBranch.to_string(),
-                name: String::new(),
-                description: None,
-                state: MultiSelectState::On,
-                ..Default::default()
-            },
-        ];
-
-        assert_eq!(
-            line_text(
-                preview_data.status_line_for_items(
-                    items
-                        .iter()
-                        .filter_map(|item| item.id.parse::<StatusLineItem>().ok()),
-                    /*truncatable*/ &BTreeSet::new(),
-                    /*use_theme_colors*/ true,
-                )
-            ),
-            Some("gpt-5 · feat/awesome-feature".to_string())
-        );
-    }
-
-    #[test]
-    fn preview_includes_thread_title() {
+    fn preview_fills_missing_runtime_values_with_placeholders() {
         let preview_data = StatusSurfacePreviewData::from_iter([
             (
                 StatusLineItem::ModelName.preview_item(),
@@ -952,34 +871,18 @@ mod tests {
                 "Roadmap cleanup".to_string(),
             ),
         ]);
-        let items = [
-            MultiSelectItem {
-                id: StatusLineItem::ModelName.to_string(),
-                name: String::new(),
-                description: None,
-                state: MultiSelectState::On,
-                ..Default::default()
-            },
-            MultiSelectItem {
-                id: StatusLineItem::ThreadTitle.to_string(),
-                name: String::new(),
-                description: None,
-                state: MultiSelectState::On,
-                ..Default::default()
-            },
-        ];
-
+        let preview = preview_data.status_line_for_items(
+            [
+                StatusLineItem::ModelName,
+                StatusLineItem::GitBranch,
+                StatusLineItem::ThreadTitle,
+            ],
+            /*truncatable*/ &BTreeSet::new(),
+            /*use_theme_colors*/ true,
+        );
         assert_eq!(
-            line_text(
-                preview_data.status_line_for_items(
-                    items
-                        .iter()
-                        .filter_map(|item| item.id.parse::<StatusLineItem>().ok()),
-                    /*truncatable*/ &BTreeSet::new(),
-                    /*use_theme_colors*/ true,
-                )
-            ),
-            Some("gpt-5 · Roadmap cleanup".to_string())
+            line_text(preview).as_deref(),
+            Some("gpt-5 · feat/awesome-feature · Roadmap cleanup"),
         );
     }
 
@@ -1002,7 +905,7 @@ mod tests {
                 AppEventSender::new(tx),
                 crate::keymap::RuntimeKeymap::defaults().list,
             );
-            let output = render_lines(&view, /*width*/ 80);
+            let output = render_picker_lines(&view, /*width*/ 80);
             assert!(output.contains(&crate::terminal_hyperlinks::osc8_hyperlink(url, "P")));
             view.handle_key_event(crossterm::event::KeyCode::Enter.into());
             assert!(matches!(

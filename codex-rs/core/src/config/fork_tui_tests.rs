@@ -2,7 +2,9 @@
 
 use super::*;
 use codex_config::types::ChatboxPlaceholderTips;
+use core_test_support::TempDirExt;
 use pretty_assertions::assert_eq;
+use tempfile::tempdir;
 
 #[test]
 fn tui_primary_accent_deserializes_from_toml() {

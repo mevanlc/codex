@@ -13,6 +13,7 @@ const TAG_WIDTH: usize = "Plugin".len();
 pub(crate) enum Selection {
     File {
         path: PathBuf,
+        full_path: PathBuf,
         match_type: MatchType,
     },
     Tool {

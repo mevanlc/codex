@@ -110,6 +110,7 @@ fn file_match_to_row(file_match: &FileMatch) -> SearchResult {
         label_style: ThreadLabelStyle::Plain,
         selection: Selection::File {
             path: file_match.path.clone(),
+            full_path: file_match.full_path(),
             match_type: file_match.match_type,
         },
         match_indices: file_match

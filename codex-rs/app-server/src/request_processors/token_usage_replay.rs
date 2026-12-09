@@ -23,7 +23,6 @@ use codex_app_server_protocol::TurnStatus;
 use codex_core::CodexThread;
 use codex_protocol::ThreadId;
 use codex_protocol::protocol::EventMsg;
-use codex_protocol::protocol::TurnStartedEvent;
 use codex_rollout::RolloutItem;
 
 use crate::outgoing_message::ConnectionId;
@@ -78,41 +77,43 @@ fn latest_token_usage_turn_id_from_rollout_items(
     rollout_items: &[RolloutItem],
     turns: &[Turn],
 ) -> Option<String> {
-    let token_count_index = rollout_items
-        .iter()
-        .rposition(|item| matches!(item, RolloutItem::EventMsg(EventMsg::TokenCount(_))))?;
+    let token_count_index = rollout_items.iter().rposition(|item| {
+        matches!(
+            item,
+            RolloutItem::EventMsg {
+                event: EventMsg::TokenCount(_),
+                ..
+            }
+        )
+    })?;
     let mut builder = ThreadHistoryBuilder::new();
     for item in &rollout_items[..token_count_index] {
-        let turn_id = match item {
-            RolloutItem::Compacted(compacted) if !builder.has_active_turn() => compacted
-                .resume_metadata
-                .as_ref()
-                .and_then(|metadata| metadata.last_started_turn_id.as_ref()),
-            RolloutItem::TurnContext(context) if builder.active_turn_id_if_explicit().is_none() => {
-                context.turn_id.as_ref()
-            }
-            _ => None,
-        };
-        if let Some(turn_id) = turn_id {
-            // A bounded resume omits the original start event. Seed only this
-            // attribution builder so subsequent turn boundaries behave normally.
-            // The checkpoint can lack a turn id after a settings update; the
-            // following baseline still identifies the turn that owns its usage.
-            builder.handle_event(&EventMsg::TurnStarted(TurnStartedEvent {
-                turn_attribution: None,
-                turn_id: turn_id.clone(),
-                root_turn_id: None,
-                trace_id: None,
-                started_at: None,
-                model_context_window: None,
-                collaboration_mode_kind: Default::default(),
-            }));
-        }
         builder.handle_rollout_item(item);
     }
 
     if turns.is_empty() {
-        return builder.active_turn_id_if_explicit();
+        return builder.active_turn_id_if_explicit().or_else(|| {
+            // A compaction checkpoint can cut off TurnStarted. Only trust a
+            // saved context from the turn that owns this count.
+            let start = builder.active_turn_start_index()?;
+            let [RolloutItem::Compacted(checkpoint), rest @ ..] =
+                &rollout_items[start..token_count_index]
+            else {
+                return None;
+            };
+            if let Some(turn_id) = checkpoint
+                .resume_metadata
+                .as_ref()
+                .and_then(|metadata| metadata.last_started_turn_id.as_ref())
+            {
+                return Some(turn_id.clone());
+            }
+            let context = rest.iter().rev().find_map(|item| match item {
+                RolloutItem::TurnContext(context) => Some(context),
+                _ => None,
+            })?;
+            context.turn_id.clone()
+        });
     }
 
     let active_turn_id = builder.active_turn_id()?;

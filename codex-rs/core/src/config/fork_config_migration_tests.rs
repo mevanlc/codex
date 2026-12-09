@@ -1,5 +1,7 @@
 use super::*;
 use crate::config::load_config_toml_with_layer_stack;
+use codex_config::ConfigLayerSource;
+use codex_config::ConfigLoadOptions;
 use pretty_assertions::assert_eq;
 
 #[tokio::test]

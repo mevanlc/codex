@@ -4,7 +4,7 @@ assertion_line: 5410
 expression: terminal.backend()
 ---
 "                                                                                                    "
-"! git status                                                                                        "
+"! echo $env:HTTP_PROXY                                                                              "
 "                                                                                                    "
 "                                                                                                    "
 "                                                                                                    "

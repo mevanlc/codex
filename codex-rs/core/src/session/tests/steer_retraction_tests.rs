@@ -20,10 +20,7 @@ async fn retract_steer_removes_matching_pending_input() {
     crate::session::turn_input::handle(
         &sess,
         TurnInputRequest::new(SubmittedTurnInput::UserInput {
-            content: vec![UserInput::Text {
-                text: "retract me".to_string(),
-                text_elements: Vec::new(),
-            }],
+            content: vec![ResolvedUserInput::text("retract me".to_string())],
             client_id: Some("client-message-1".to_string()),
         }),
         TurnInputMode::Steer {
@@ -38,9 +35,12 @@ async fn retract_steer_removes_matching_pending_input() {
         sess.retract_steer(&tc.sub_id, "client-message-1").await,
         RetractSteerStatus::Retracted
     );
-    assert_eq!(
-        (sess.input_queue.get_pending_input(&sess.active_turn).await).0,
-        Vec::<TurnInput>::new()
+    assert!(
+        sess.input_queue
+            .get_pending_input(&sess.active_turn)
+            .await
+            .0
+            .is_empty()
     );
 
     sess.abort_all_tasks(TurnAbortReason::Interrupted).await;
@@ -62,10 +62,7 @@ async fn retract_steer_does_not_remove_input_after_drain_or_from_another_turn() 
     crate::session::turn_input::handle(
         &sess,
         TurnInputRequest::new(SubmittedTurnInput::UserInput {
-            content: vec![UserInput::Text {
-                text: "keep me".to_string(),
-                text_elements: Vec::new(),
-            }],
+            content: vec![ResolvedUserInput::text("keep me".to_string())],
             client_id: Some("client-message-1".to_string()),
         }),
         TurnInputMode::Steer {
@@ -82,18 +79,19 @@ async fn retract_steer_does_not_remove_input_after_drain_or_from_another_turn() 
     );
     assert_eq!(
         (sess.input_queue.get_pending_input(&sess.active_turn).await).0,
-        vec![TurnInput::UserInput {
-            content: vec![UserInput::Text {
-                text: "keep me".to_string(),
-                text_elements: Vec::new(),
-            }],
-            client_id: Some("client-message-1".to_string()),
-            retractable: true,
-            metadata: UserInputMetadata {
-                acceptance_order: Some(0),
-                ..Default::default()
-            },
-        }]
+        vec![
+            TurnInput::UserInput {
+                content: vec![ResolvedUserInput::text("keep me".to_string())],
+                client_id: Some("client-message-1".to_string()),
+                retractable: true,
+                metadata: UserInputMetadata {
+                    acceptance_order: Some(0),
+                    native_realtime_origin: codex_extension_api::NativeRealtimeOrigin::Typed,
+                    ..Default::default()
+                },
+            }
+            .into()
+        ]
     );
     assert_eq!(
         sess.retract_steer(&tc.sub_id, "client-message-1").await,
@@ -134,10 +132,7 @@ async fn assert_steer_with_metadata_not_retractable(update: ResponsesApiClientMe
     .await;
 
     let mut request = TurnInputRequest::new(SubmittedTurnInput::UserInput {
-        content: vec![UserInput::Text {
-            text: "not retractable".to_string(),
-            text_elements: Vec::new(),
-        }],
+        content: vec![ResolvedUserInput::text("not retractable".to_string())],
         client_id: Some("client-message-1".to_string()),
     });
     request.responsesapi_client_metadata = update;
