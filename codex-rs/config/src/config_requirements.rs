@@ -9,8 +9,10 @@ use codex_protocol::config_types::ForcedLoginMethod;
 use codex_protocol::config_types::SandboxMode;
 use codex_protocol::config_types::ToolResultLogConfig;
 use codex_protocol::config_types::WebSearchMode;
+use codex_protocol::models::ManagedFileSystemPermissions;
 use codex_protocol::models::PermissionProfile;
 use codex_protocol::openai_models::ReasoningEffort;
+use codex_protocol::permissions::grants_root_write;
 use codex_protocol::protocol::AskForApproval;
 use codex_utils_absolute_path::AbsolutePathBuf;
 use serde::Deserialize;
@@ -35,6 +37,7 @@ use crate::ManagedHooksRequirementsToml;
 use crate::McpServerRequirement;
 use crate::PluginRequirementsToml;
 use crate::RequirementsExecPolicy;
+use crate::WorkspaceAnnouncementToml;
 use crate::browser_computer_use_requirements::BrowserUseRequirementsToml;
 use crate::browser_computer_use_requirements::ComputerUseRequirementsToml;
 use crate::config_toml::ConfigToml;
@@ -168,6 +171,8 @@ impl<T> std::ops::DerefMut for ConstrainedWithSource<T> {
 /// normalization.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ConfigRequirements {
+    /// Only [gateway] enrollment can supply the managed Gateway URL and OAuth grant.
+    pub gateway_enrolled: bool,
     pub allowed_login_methods: Option<Sourced<Vec<ForcedLoginMethod>>>,
     pub allowed_chatgpt_workspaces: Option<Sourced<Vec<String>>>,
     pub cli_auth_credentials_store: Option<Sourced<AuthCredentialsStoreMode>>,
@@ -177,6 +182,7 @@ pub struct ConfigRequirements {
     pub log_dir: Option<Sourced<AbsolutePathBuf>>,
     pub model_catalog_json: Option<Sourced<AbsolutePathBuf>>,
     pub model_provider: Option<Sourced<String>>,
+    pub allowed_model_providers: Option<Sourced<Vec<String>>>,
     pub model_providers: Option<Sourced<HashMap<String, ModelProviderInfo>>>,
     pub check_for_update_on_startup: Option<Sourced<bool>>,
     pub allow_login_shell: Option<Sourced<bool>>,
@@ -217,6 +223,7 @@ pub struct ConfigRequirements {
 impl Default for ConfigRequirements {
     fn default() -> Self {
         Self {
+            gateway_enrolled: false,
             allowed_login_methods: None,
             allowed_chatgpt_workspaces: None,
             cli_auth_credentials_store: None,
@@ -226,6 +233,7 @@ impl Default for ConfigRequirements {
             log_dir: None,
             model_catalog_json: None,
             model_provider: None,
+            allowed_model_providers: None,
             model_providers: None,
             check_for_update_on_startup: None,
             allow_login_shell: None,
@@ -1254,6 +1262,9 @@ pub struct ConfigRequirementsToml {
     pub model_catalog_json: Option<AbsolutePathBuf>,
     /// Exact provider selection, overriding local and session configuration.
     pub model_provider: Option<String>,
+    /// Permitted inference providers. The first is the fallback when no provider is selected.
+    /// Custom IDs must have a managed definition. An empty list permits no inference.
+    pub allowed_model_providers: Option<Vec<String>>,
     /// Complete provider definitions; each entry replaces the configured provider.
     pub model_providers: Option<HashMap<String, ModelProviderInfo>>,
     pub check_for_update_on_startup: Option<bool>,
@@ -1281,6 +1292,12 @@ pub struct ConfigRequirementsToml {
     pub hooks: Option<ManagedHooksRequirementsToml>,
     pub mcp_servers: Option<BTreeMap<String, McpServerRequirement>>,
     pub plugins: Option<BTreeMap<String, PluginRequirementsToml>>,
+    /// Ordered workspace announcements. A higher-priority list replaces the entire list.
+    #[serde(
+        default,
+        deserialize_with = "crate::workspace_announcements::deserialize"
+    )]
+    pub workspace_announcements: Option<Vec<WorkspaceAnnouncementToml>>,
     pub marketplaces: Option<MarketplaceRequirementsToml>,
     pub otel: Option<Box<OtelRequirementsToml>>,
     pub apps: Option<AppsRequirementsToml>,
@@ -1450,6 +1467,7 @@ impl<T> std::ops::Deref for Sourced<T> {
 
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct ConfigRequirementsWithSources {
+    pub gateway_enrolled: bool,
     pub config_server: Option<Sourced<crate::ConfigServer>>,
     pub allowed_login_methods: Option<Sourced<Vec<ForcedLoginMethod>>>,
     pub allowed_chatgpt_workspaces: Option<Sourced<Vec<String>>>,
@@ -1460,6 +1478,7 @@ pub struct ConfigRequirementsWithSources {
     pub log_dir: Option<Sourced<AbsolutePathBuf>>,
     pub model_catalog_json: Option<Sourced<AbsolutePathBuf>>,
     pub model_provider: Option<Sourced<String>>,
+    pub allowed_model_providers: Option<Sourced<Vec<String>>>,
     pub model_providers: Option<Sourced<HashMap<String, ModelProviderInfo>>>,
     pub check_for_update_on_startup: Option<Sourced<bool>>,
     pub allow_login_shell: Option<Sourced<bool>>,
@@ -1483,6 +1502,7 @@ pub struct ConfigRequirementsWithSources {
     pub hooks: Option<Sourced<ManagedHooksRequirementsToml>>,
     pub mcp_servers: Option<Sourced<BTreeMap<String, McpServerRequirement>>>,
     pub plugins: Option<Sourced<BTreeMap<String, PluginRequirementsToml>>>,
+    pub workspace_announcements: Option<Sourced<Vec<WorkspaceAnnouncementToml>>>,
     pub marketplaces: Option<Sourced<MarketplaceRequirementsToml>>,
     pub otel: Option<Box<Sourced<OtelRequirementsToml>>>,
     pub apps: Option<Sourced<AppsRequirementsToml>>,
@@ -1548,6 +1568,7 @@ impl ConfigRequirementsWithSources {
             log_dir: _,
             model_catalog_json: _,
             model_provider: _,
+            allowed_model_providers: _,
             model_providers: _,
             check_for_update_on_startup: _,
             allow_login_shell: _,
@@ -1572,6 +1593,7 @@ impl ConfigRequirementsWithSources {
             hooks: _,
             mcp_servers: _,
             plugins: _,
+            workspace_announcements: _,
             marketplaces: _,
             otel: _,
             apps: _,
@@ -1622,6 +1644,7 @@ impl ConfigRequirementsWithSources {
                 log_dir,
                 model_catalog_json,
                 model_provider,
+                allowed_model_providers,
                 model_providers,
                 check_for_update_on_startup,
                 allow_login_shell,
@@ -1645,6 +1668,7 @@ impl ConfigRequirementsWithSources {
                 hooks,
                 mcp_servers,
                 plugins,
+                workspace_announcements,
                 marketplaces,
                 rules,
                 enforce_residency,
@@ -1709,6 +1733,7 @@ impl ConfigRequirementsWithSources {
     /// network field when selecting an executor policy, including on resume.
     pub fn into_toml(self) -> ConfigRequirementsToml {
         let ConfigRequirementsWithSources {
+            gateway_enrolled: _,
             config_server,
             allowed_login_methods,
             allowed_chatgpt_workspaces,
@@ -1719,6 +1744,7 @@ impl ConfigRequirementsWithSources {
             log_dir,
             model_catalog_json,
             model_provider,
+            allowed_model_providers,
             model_providers,
             check_for_update_on_startup,
             allow_login_shell,
@@ -1742,6 +1768,7 @@ impl ConfigRequirementsWithSources {
             hooks,
             mcp_servers,
             plugins,
+            workspace_announcements,
             marketplaces,
             otel,
             apps,
@@ -1781,6 +1808,7 @@ impl ConfigRequirementsWithSources {
             log_dir: log_dir.map(|sourced| sourced.value),
             model_catalog_json: model_catalog_json.map(|sourced| sourced.value),
             model_provider: model_provider.map(|sourced| sourced.value),
+            allowed_model_providers: allowed_model_providers.map(|sourced| sourced.value),
             model_providers: model_providers.map(|sourced| sourced.value),
             check_for_update_on_startup: check_for_update_on_startup.map(|sourced| sourced.value),
             allow_login_shell: allow_login_shell.map(|sourced| sourced.value),
@@ -1806,6 +1834,7 @@ impl ConfigRequirementsWithSources {
             hooks: hooks.map(|sourced| sourced.value),
             mcp_servers: mcp_servers.map(|sourced| sourced.value),
             plugins: plugins.map(|sourced| sourced.value),
+            workspace_announcements: workspace_announcements.map(|sourced| sourced.value),
             marketplaces: marketplaces.map(|sourced| sourced.value),
             otel: otel.map(|sourced| Box::new(sourced.value)),
             apps: apps.map(|sourced| sourced.value),
@@ -1854,6 +1883,20 @@ pub enum SandboxModeRequirement {
     ExternalSandbox,
 }
 
+impl SandboxModeRequirement {
+    pub fn for_allowlist(profile: &PermissionProfile) -> Self {
+        if let PermissionProfile::Managed {
+            file_system: ManagedFileSystemPermissions::Restricted { entries, .. },
+            ..
+        } = profile
+            && grants_root_write(entries)
+        {
+            return Self::DangerFullAccess;
+        }
+        sandbox_mode_requirement_for_permission_profile(profile)
+    }
+}
+
 impl From<SandboxMode> for SandboxModeRequirement {
     fn from(mode: SandboxMode) -> Self {
         match mode {
@@ -1865,6 +1908,12 @@ impl From<SandboxMode> for SandboxModeRequirement {
 }
 
 impl ConfigRequirementsToml {
+    /// Remove both representations of the command network policy.
+    pub fn clear_network(&mut self) {
+        self.network = None;
+        PermissionsRequirementsToml::take_network(&mut self.permissions);
+    }
+
     /// Apply the default only after the requirements layers have been merged.
     pub fn local_allowed(&self) -> bool {
         self.allow_local.unwrap_or(true)
@@ -1903,6 +1952,7 @@ impl ConfigRequirementsToml {
             && self.log_dir.is_none()
             && self.model_catalog_json.is_none()
             && self.model_provider.is_none()
+            && self.allowed_model_providers.is_none()
             && self.model_providers.as_ref().is_none_or(HashMap::is_empty)
             && self.check_for_update_on_startup.is_none()
             && self.allow_login_shell.is_none()
@@ -1951,6 +2001,7 @@ impl ConfigRequirementsToml {
                 .plugins
                 .as_ref()
                 .is_none_or(|plugins| plugins.values().all(PluginRequirementsToml::is_empty))
+            && self.workspace_announcements.is_none()
             && self
                 .marketplaces
                 .as_ref()
@@ -2021,9 +2072,6 @@ impl ConfigRequirementsToml {
         }
         apply_exact!(model_catalog_json);
         apply_exact!(model_provider);
-        if let Some(providers) = &self.model_providers {
-            config.model_providers.extend(providers.clone());
-        }
         apply_exact!(check_for_update_on_startup);
         apply_exact!(allow_login_shell);
 
@@ -2054,6 +2102,14 @@ impl ConfigRequirementsToml {
             .and_then(|storage| storage.exact_requirement_for_config_path(segments))
         {
             return Some(field);
+        }
+        if self.allowed_model_providers.is_some()
+            && (config_paths_overlap(segments, &["model_providers"])
+                || config_paths_overlap(segments, &["openai_base_url"])
+                || (self.manages_chatgpt_route()
+                    && config_paths_overlap(segments, &["chatgpt_base_url"])))
+        {
+            return Some("allowed_model_providers");
         }
         if self.model_providers.as_ref().is_some_and(|providers| {
             providers
@@ -2335,6 +2391,7 @@ impl TryFrom<ConfigRequirementsWithSources> for ConfigRequirements {
         // defaults also remain there because they are initialization values;
         // model-specific auto-review requirements are runtime constraints.
         let ConfigRequirementsWithSources {
+            gateway_enrolled,
             config_server: _,
             allowed_login_methods,
             allowed_chatgpt_workspaces,
@@ -2345,6 +2402,7 @@ impl TryFrom<ConfigRequirementsWithSources> for ConfigRequirements {
             log_dir,
             model_catalog_json,
             model_provider,
+            allowed_model_providers,
             model_providers,
             check_for_update_on_startup,
             allow_login_shell,
@@ -2368,6 +2426,7 @@ impl TryFrom<ConfigRequirementsWithSources> for ConfigRequirements {
             hooks,
             mcp_servers,
             plugins,
+            workspace_announcements: _,
             marketplaces,
             otel,
             apps: _apps,
@@ -2508,7 +2567,7 @@ impl TryFrom<ConfigRequirementsWithSources> for ConfigRequirements {
 
                 let requirement_source_for_error = requirement_source.clone();
                 let constrained = Constrained::new(default_permission_profile, move |candidate| {
-                    let mode = sandbox_mode_requirement_for_permission_profile(candidate);
+                    let mode = SandboxModeRequirement::for_allowlist(candidate);
                     if modes.contains(&mode) {
                         Ok(())
                     } else {
@@ -2734,6 +2793,7 @@ impl TryFrom<ConfigRequirementsWithSources> for ConfigRequirements {
         let guardian_policy_config_source = guardian_policy_config.map(|sourced| sourced.source);
         let guardian_extra_policy_source = guardian_extra_policy.map(|sourced| sourced.source);
         Ok(ConfigRequirements {
+            gateway_enrolled,
             allowed_login_methods,
             allowed_chatgpt_workspaces,
             cli_auth_credentials_store,
@@ -2743,6 +2803,7 @@ impl TryFrom<ConfigRequirementsWithSources> for ConfigRequirements {
             log_dir,
             model_catalog_json,
             model_provider,
+            allowed_model_providers,
             model_providers,
             check_for_update_on_startup,
             allow_login_shell,

@@ -110,6 +110,47 @@ async fn activation_sends_only_identity_and_excludes_turns() {
 }
 
 #[tokio::test]
+async fn feedback_shares_history_once_and_requires_a_valid_receipt() {
+    let id = "1234567890abcdef1234567890abcdef";
+    let mut fixture = fixture_responses(vec![
+        response(
+            vec![frame(format!("\x0a\x20{id}").as_bytes())],
+            tonic::Status::ok(""),
+        ),
+        response(vec![frame(&[])], tonic::Status::ok("")),
+    ])
+    .await;
+    assert_eq!(
+        fixture
+            .client
+            .upload_feedback_with_history("t", "bug", Some("note"))
+            .await
+            .unwrap(),
+        id
+    );
+    assert_request(
+        &mut fixture,
+        "UploadFeedback",
+        b"\x0a\x01t\x12\x03bug\x1a\x04note\x20\x01\x2a\x02v1",
+    )
+    .await;
+    assert!(matches!(
+        fixture
+            .client
+            .upload_feedback_with_history("u", "bug", /*reason*/ None)
+            .await,
+        Err(MutationError::OutcomeUnknown(Error::InvalidResponse))
+    ));
+    assert_request(
+        &mut fixture,
+        "UploadFeedback",
+        b"\x0a\x01u\x12\x03bug\x20\x01\x2a\x02v1",
+    )
+    .await;
+    assert!(fixture.requests.try_recv().is_err());
+}
+
+#[tokio::test]
 async fn archive_addresses_the_requested_thread_and_requires_acknowledgment() {
     let mut fixture = fixture_responses(vec![
         response(vec![frame(&[])], tonic::Status::ok("")),
@@ -308,6 +349,9 @@ async fn activation_preserves_native_settings_and_thread_metadata() {
     assert!(server.requests.try_recv().is_err());
 }
 
+// Native Prewarm serviceName (24) is persisted as the Cloud thread originator.
+const PREWARM_CLOUD_SERVICE_NAME: &[u8] = b"\xc2\x01\x0bcodex_cloud";
+
 // Native Prewarm pluginsMcp (28) with productSku (1) set to "codex".
 const PREWARM_CODEX_PLUGINS: &[u8] = b"\xe2\x01\x07\x0a\x05codex";
 
@@ -323,12 +367,20 @@ async fn prewarm_defers_readiness_for_explicit_environments() {
     assert!(matches!(
         fixture
             .client
-            .prewarm_default_thread(/*model*/ None, /*model_provider*/ None)
+            .prewarm_thread_with_service_name(
+                /*model*/ None,
+                /*model_provider*/ None,
+                /*environment*/ None,
+                Some("codex_cloud".into()),
+                Some("high".into()),
+            )
             .await,
         Err(Error::InvalidResponse)
     ));
     let expected = [
-        b"\x52\x04\x0a\x02\x0a\x00".as_slice(),
+        b"\x2a\x06\x52\x04high".as_slice(),
+        b"\x52\x04\x0a\x02\x0a\x00",
+        PREWARM_CLOUD_SERVICE_NAME,
         PREWARM_CODEX_PLUGINS,
     ]
     .concat();
@@ -337,7 +389,7 @@ async fn prewarm_defers_readiness_for_explicit_environments() {
     assert!(matches!(
         fixture
             .client
-            .prewarm_thread(
+            .prewarm_thread_with_service_name(
                 /*model*/ None,
                 /*model_provider*/ None,
                 Some(EnvironmentSelection::Project(ProjectEnvironment {
@@ -348,6 +400,8 @@ async fn prewarm_defers_readiness_for_explicit_environments() {
                         "https://github.com/acme/lib.git".to_owned(),
                     ],
                 })),
+                Some("codex_cloud".into()),
+                /*effort*/ None,
             )
             .await,
         Err(Error::InvalidResponse)
@@ -361,6 +415,7 @@ async fn prewarm_defers_readiness_for_explicit_environments() {
         b"\x0a\x21\x2a\x1f",
         b"https://github.com/acme/lib.git",
         b"\x12\x03App",
+        PREWARM_CLOUD_SERVICE_NAME,
         PREWARM_CODEX_PLUGINS,
         b"\xe8\x01\x01",
     ]
@@ -370,16 +425,19 @@ async fn prewarm_defers_readiness_for_explicit_environments() {
     assert!(matches!(
         fixture
             .client
-            .prewarm_thread(
+            .prewarm_thread_with_service_name(
                 /*model*/ None,
                 /*model_provider*/ None,
                 Some(EnvironmentSelection::Saved("ws~asenvcfg_saved".to_owned())),
+                Some("codex_cloud".into()),
+                /*effort*/ None,
             )
             .await,
         Err(Error::InvalidResponse)
     ));
     let expected = [
         b"\x52\x17\x0a\x15\x0a\x13\x0a\x11ws~asenvcfg_saved".as_slice(),
+        PREWARM_CLOUD_SERVICE_NAME,
         PREWARM_CODEX_PLUGINS,
         b"\xe8\x01\x01",
     ]
@@ -817,7 +875,7 @@ async fn https_enforces_unmanaged_endpoint_restrictions_before_connecting() {
             _ = listener.accept() => panic!("denied destination was contacted"),
         }
         tokio::select! {
-            result = client.attach_realtime() => assert!(matches!(result, Err(Error::RealtimeConnect))),
+            result = client.attach_realtime(/*refreshed*/ None) => assert!(matches!(result, Err(Error::RealtimeConnect))),
             _ = listener.accept() => panic!("voice connected to a denied destination"),
         }
     })
@@ -837,11 +895,21 @@ async fn realtime_requires_a_valid_server_clock_sample() {
             Credentials::new("token", "account").unwrap(),
         )
         .unwrap();
+        let other = Credentials::new("rotated", "another-account").unwrap();
+        assert!(matches!(
+            client.attach_realtime(Some(other)).await,
+            Err(Error::InvalidCredentials)
+        ));
         let server = async {
             let (socket, _) = listener.accept().await.unwrap();
             tokio_tungstenite::accept_hdr_async(
                 socket,
-                |_: &_, mut response: http::Response<()>| {
+                |request: &tokio_tungstenite::tungstenite::handshake::server::Request,
+                 mut response: http::Response<()>| {
+                    assert_eq!(
+                        request.headers()[http::header::AUTHORIZATION],
+                        "Bearer rotated"
+                    );
                     response.headers_mut().insert(
                         http::header::SEC_WEBSOCKET_PROTOCOL,
                         http::HeaderValue::from_static("codex-app-server"),
@@ -857,7 +925,8 @@ async fn realtime_requires_a_valid_server_clock_sample() {
             .await
             .unwrap();
         };
-        let (_, result) = tokio::join!(server, client.attach_realtime());
+        let refreshed = Credentials::new("rotated", "account").unwrap();
+        let (_, result) = tokio::join!(server, client.attach_realtime(Some(refreshed)));
         assert!(matches!(result, Err(Error::RealtimeClockUnavailable)));
     }
 }

@@ -27,6 +27,8 @@ mod settings;
 pub mod telemetry;
 mod thread_recovery;
 mod update_loop;
+pub use update_loop::CliUpdate;
+pub use update_loop::request_background_update_check;
 mod update_policy;
 
 use std::collections::BTreeMap;
@@ -352,11 +354,16 @@ fn ensure_supported_platform() -> Result<()> {
     ))
 }
 
+#[derive(Clone, Copy)]
+enum Caller {
+    LifecycleCommand,
+    FeatureAwareCommand,
+    TuiAutoStart,
+}
+
 #[derive(Clone)]
 struct Daemon {
-    // Feature-aware TUI startup owns a live terminal. Direct lifecycle commands
-    // must still report their diagnostics to stderr.
-    log_diagnostics: bool,
+    caller: Caller,
     codex_home: PathBuf,
     package_root: PathBuf,
     socket_path: PathBuf,
@@ -380,7 +387,7 @@ impl Daemon {
         let managed_codex_bin = managed_codex_bin(&package_root);
         let (pid_file, update_pid_file) = (DAEMON_PID_FILE_NAME, DAEMON_UPDATE_PID_FILE_NAME);
         Ok(Self {
-            log_diagnostics: false,
+            caller: Caller::LifecycleCommand,
             codex_home: codex_home.into_path_buf(),
             package_root,
             socket_path,
@@ -393,10 +400,9 @@ impl Daemon {
     }
 
     fn diagnostic(&self, message: std::fmt::Arguments<'_>) {
-        if self.log_diagnostics {
-            tracing::info!("{message}");
-        } else {
-            eprintln!("{message}");
+        match self.caller {
+            Caller::LifecycleCommand => eprintln!("{message}"),
+            Caller::FeatureAwareCommand | Caller::TuiAutoStart => tracing::info!("{message}"),
         }
     }
 
@@ -737,22 +743,17 @@ impl Daemon {
                 Err(err) => break (err, false),
             }
         };
-        let context = self.app_server_not_ready_context().await;
-        Err(err).context(if exited_before_ready {
-            StartFailure::EarlyChildExit("readiness", context)
-        } else {
-            StartFailure::ReadinessTimeout(context)
-        })
-    }
-
-    async fn app_server_not_ready_context(&self) -> String {
         let mut context = format!(
             "app server did not become ready on {}",
             self.socket_path.display()
         );
         self.append_daemon_app_server_context(&mut context).await;
-        backend::append_stderr_log_tail_context(&self.pid_file, &mut context).await;
-        context
+        let failure = backend::append_stderr_log_tail_context(&self.pid_file, &mut context).await;
+        Err(err).context(if exited_before_ready {
+            StartFailure::EarlyChildExit("readiness", failure, context)
+        } else {
+            StartFailure::ReadinessTimeout(context)
+        })
     }
 
     async fn append_daemon_app_server_context(&self, context: &mut String) {
@@ -1019,14 +1020,11 @@ impl Daemon {
 
     async fn ensure_managed_updater(&self, settings: &DaemonSettings) -> Result<bool> {
         let updater = backend::pid_update_loop_backend(self.backend_paths(settings));
-        let allowed = if settings.auto_update_enabled {
-            crate::update_policy::allowed(self).await
-        } else {
-            Ok(false)
-        };
-        if !matches!(&allowed, Ok(true)) {
+        // On a policy read error leave the worker alive. Its scheduled check
+        // retries policy loading before it can install anything.
+        if !settings.auto_update_enabled || !crate::update_policy::allowed(self).await? {
             updater.stop().await?;
-            return allowed;
+            return Ok(false);
         }
         if !self.is_stable_standalone_release()? {
             // An installer publishes current and the latest marker separately.
@@ -1189,7 +1187,15 @@ impl Daemon {
         pid: Option<u32>,
         app_server_version: Option<String>,
     ) -> LifecycleOutput {
-        let managed_codex_version = self.managed_codex_version_best_effort().await;
+        // The TUI uses the connected server's version. Avoid launching the installed
+        // binary just to fill unused metadata on every warm automatic start.
+        let managed_codex_version = if matches!(self.caller, Caller::TuiAutoStart)
+            && status == LifecycleStatus::AlreadyRunning
+        {
+            None
+        } else {
+            self.managed_codex_version_best_effort().await
+        };
         LifecycleOutput {
             status,
             backend,
@@ -1410,7 +1416,7 @@ mod tests {
             .join(".local/share/mevanlc-codex/packages/app-server-daemon/current");
         std::fs::create_dir_all(&legacy).expect("legacy selection");
         let daemon = Daemon {
-            log_diagnostics: false,
+            caller: super::Caller::LifecycleCommand,
             codex_home: state.parent().expect("home").to_path_buf(),
             package_root: super::managed_install::package_root(state.parent().expect("home")),
             socket_path: home.path().join("server.sock"),
@@ -1451,7 +1457,7 @@ mod tests {
         let temp = TempDir::new().expect("temp dir");
         let state = temp.path().join("missing-home").join("daemon-state");
         let daemon = Daemon {
-            log_diagnostics: false,
+            caller: super::Caller::LifecycleCommand,
             codex_home: state.parent().expect("home").to_path_buf(),
             package_root: super::managed_install::package_root(state.parent().expect("home")),
             socket_path: state.join("server.sock"),
@@ -1479,7 +1485,7 @@ mod tests {
             .await
             .expect("private state directory");
         let daemon = Daemon {
-            log_diagnostics: false,
+            caller: super::Caller::LifecycleCommand,
             codex_home: state.parent().expect("home").to_path_buf(),
             package_root: super::managed_install::package_root(state.parent().expect("home")),
             socket_path: home.path().join("server.sock"),
@@ -1535,7 +1541,7 @@ mod tests {
             .expect("current local build");
         let state = home.path().join("app-server-daemon");
         let daemon = Daemon {
-            log_diagnostics: false,
+            caller: super::Caller::LifecycleCommand,
             codex_home: state.parent().expect("home").to_path_buf(),
             package_root: super::managed_install::package_root(state.parent().expect("home")),
             socket_path: home
@@ -1565,7 +1571,7 @@ mod tests {
     async fn readiness_reports_stderr_promptly_when_daemon_is_gone() {
         let temp_dir = TempDir::new().expect("temp dir");
         let daemon = Daemon {
-            log_diagnostics: false,
+            caller: super::Caller::LifecycleCommand,
             codex_home: temp_dir.path().to_path_buf(),
             package_root: super::managed_install::package_root(temp_dir.path()),
             socket_path: temp_dir.path().join("app-server-control.sock"),
@@ -1576,7 +1582,10 @@ mod tests {
             managed_codex_bin: temp_dir.path().join("missing-codex"),
         };
         let stderr_log = daemon.pid_file.with_extension("stderr.log");
-        tokio::fs::write(&stderr_log, "unexpected argument")
+        // Keep the fatal header outside the displayed 4 KiB tail.
+        let cause = "x".repeat(4097);
+        let stderr = format!("Error: File exists\n\nCaused by:\n    {cause}\nunexpected argument");
+        tokio::fs::write(&stderr_log, stderr)
             .await
             .expect("write stderr log");
 
@@ -1608,9 +1617,12 @@ mod tests {
                 stderr_log.display()
             )
         );
-        assert_eq!(
-            super::StartError::from(error).failure_reason(),
-            "early_child_exit"
+        let failure = super::StartError::from(error);
+        assert_eq!(failure.failure_reason(), "early_child_exit");
+        assert!(
+            failure
+                .failure_tags()
+                .contains(&("child_failure", "already_exists"))
         );
     }
 }

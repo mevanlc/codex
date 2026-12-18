@@ -1,7 +1,6 @@
 //! Save status line preferences to the local user configuration.
 
 use super::App;
-use crate::app_event::AppEvent;
 use crate::bottom_pane::StatusLineItem;
 use crate::config_update::format_config_error;
 use crate::legacy_core::config::edit::ConfigEdit;
@@ -74,7 +73,7 @@ impl App {
     fn report_status_line_save_error(&mut self, message: &str, err: &anyhow::Error) {
         let error = format_config_error(err);
         tracing::error!(%error, "{message}");
-        self.app_event_tx.send(AppEvent::FollowTranscript);
+        self.request_follow_transcript();
         self.chat_widget
             .report_config_save_error(format!("{message}: {error}"));
     }

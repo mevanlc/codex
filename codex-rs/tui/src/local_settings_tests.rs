@@ -227,7 +227,11 @@ primary_accent = "3,4,5"
             },
         )
         .await?;
-        let early = LocalSettings::from_bootstrap(&bootstrap, config.codex_home.clone())?;
+        let early = LocalSettings::from_bootstrap(
+            &bootstrap,
+            config.codex_home.clone(),
+            crate::system_motion::mode(),
+        )?;
         assert_eq!(early.tui.disable_paste_burst, Some(true));
         let expected_fork = if config_text.is_empty() {
             codex_config::types::ForkTuiOptions::default()

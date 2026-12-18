@@ -89,7 +89,7 @@ async fn referenced_files_record_the_exact_bytes_read_for_each_request() {
         gif: None,
         prompt: "combine the references".to_string(),
         transparent_background: false,
-        referenced_image_paths: Some(vec![second.clone(), first.clone()]),
+        referenced_image_paths: Some(vec![second.clone().into(), first.clone().into()]),
         num_last_images_to_include: None,
     };
     let png = |color| {
@@ -131,7 +131,7 @@ async fn referenced_files_record_the_exact_bytes_read_for_each_request() {
             input_images: inputs
                 .iter()
                 .map(|(path, bytes)| ImageGenerationInputImage {
-                    path: (*path).clone(),
+                    path: (*path).clone().into(),
                     sha256: format!("{:x}", Sha256::digest(bytes)),
                 })
                 .collect(),
@@ -159,7 +159,7 @@ async fn unreadable_or_invalid_reference_does_not_build_an_edit_request() {
             gif: None,
             prompt: "edit the reference".to_string(),
             transparent_background: false,
-            referenced_image_paths: Some(vec![path]),
+            referenced_image_paths: Some(vec![path.into()]),
             num_last_images_to_include: None,
         };
         assert!(
@@ -209,7 +209,7 @@ fn imagegen_code_mode_declaration_describes_generated_image_result() {
     );
     let definitions = codex_tools::collect_code_mode_tool_definitions(
         [&spec],
-        /*code_mode_input_schema_max_bytes*/ None,
+        Default::default(),
         Default::default(),
     );
     let [definition] = definitions.as_slice() else {
@@ -496,9 +496,7 @@ async fn conflicting_image_selectors_return_tool_error() {
             prompt: "change the lighting".to_string(),
             transparent_background: false,
             referenced_image_paths: Some(vec![
-                "/tmp/image.png"
-                    .try_into()
-                    .expect("test path should be absolute"),
+                codex_utils_path_uri::LegacyAppPathString::from_string("/tmp/image.png"),
             ]),
             num_last_images_to_include: Some(1),
         },

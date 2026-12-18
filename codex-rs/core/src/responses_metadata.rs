@@ -28,6 +28,7 @@ use crate::client::X_OPENAI_SUBAGENT_HEADER;
 use codex_history::HistoryInitialization;
 
 pub(crate) const INSTALLATION_ID_KEY: &str = "installation_id";
+pub(crate) const ORIGINATOR_KEY: &str = "originator";
 pub(crate) const SESSION_ID_KEY: &str = "session_id";
 pub(crate) const THREAD_ID_KEY: &str = "thread_id";
 pub(crate) const AGENT_NAME_KEY: &str = "agent_name";
@@ -63,9 +64,12 @@ pub(crate) const NODE_REPL_AUTO_REVIEW_REQUIRED_KEY: &str = "node_repl_auto_revi
 pub(crate) const NODE_REPL_DISABLED_KEY: &str = "node_repl_disabled";
 pub(crate) const WORKSPACES_KEY: &str = "workspaces";
 
+pub(crate) const CLIENT_SESSION_VIRTUAL_HEADER: &str = "ws_request_header_oai_client_session";
+
 // App-server clients can specify additional metadata in the `responsesapi_client_metadata` param
 // when submitting a turn, but they must not override fields owned by core.
 const RESERVED_METADATA_KEYS: &[&str] = &[
+    CLIENT_SESSION_VIRTUAL_HEADER,
     "guardian_credits_requested",
     "guardian_recorded_items",
     INSTALLATION_ID_KEY,
@@ -108,6 +112,7 @@ const RESERVED_METADATA_KEYS: &[&str] = &[
 // These keys were previously valid user configuration. Accept existing configs while filtering
 // their values before constructing Core-owned request metadata.
 const BACKWARD_COMPATIBLE_RESERVED_METADATA_KEYS: &[&str] = &[
+    CLIENT_SESSION_VIRTUAL_HEADER,
     "guardian_recorded_items",
     WINDOW_NUMBER_KEY,
     FORKED_FROM_ORDINAL_EXCLUSIVE_KEY,
@@ -239,6 +244,8 @@ pub struct CodexResponsesMetadata {
     pub(crate) guardian_recorded_items: bool,
     /// Guardian parent reference; projected only onto a Guardian request.
     pub(crate) parent_response_id: Option<String>,
+    /// Deferred schema for encrypted evidence in a Guardian turn. Never sent as metadata.
+    pub(crate) guardian_replay_tool: Option<std::sync::Arc<codex_tools::ResponsesApiNamespace>>,
     /// Transport-only parent pin; never projected into headers or body metadata.
     pub(crate) parent_routing_affinity: Option<codex_http_client::ChatGptRoutingAffinity>,
     pub(crate) installation_id: String,
@@ -277,6 +284,8 @@ pub struct CodexResponsesMetadata {
     /// Selected session analytics client's collection state, independent of event eligibility or delivery.
     /// Absent when the request has no initialized session analytics context.
     pub(crate) analytics_enabled: Option<bool>,
+    /// Original session attribution from the turn submitter, sent only on eligible WebSocket turns.
+    pub(crate) client_session: Option<String>,
     pub(crate) extra: BTreeMap<String, String>,
 }
 
@@ -316,6 +325,7 @@ impl CodexResponsesMetadata {
             request_country: RequestCountry::default(),
             parent_response_id: None,
             parent_routing_affinity: None,
+            guardian_replay_tool: None,
             guardian_recorded_items: false,
             installation_id,
             session_id,
@@ -349,6 +359,7 @@ impl CodexResponsesMetadata {
             turn_started_at_unix_ms: None,
             history_ingest_requested: None,
             analytics_enabled: None,
+            client_session: None,
             extra: BTreeMap::new(),
         }
     }
@@ -412,12 +423,17 @@ impl CodexResponsesMetadata {
         serde_json::to_value(self.turn_metadata_payload()).ok()
     }
 
-    pub(crate) fn client_metadata(&self, _include_internal: bool) -> HashMap<String, String> {
+    pub(crate) fn client_metadata(
+        &self,
+        originator: &str,
+        _include_internal: bool,
+    ) -> HashMap<String, String> {
         let mut client_metadata = HashMap::from([
             (
                 X_CODEX_INSTALLATION_ID_HEADER.to_string(),
                 self.installation_id.clone(),
             ),
+            (ORIGINATOR_KEY.to_string(), originator.to_string()),
             (SESSION_ID_KEY.to_string(), self.session_id.clone()),
             (THREAD_ID_KEY.to_string(), self.thread_id.clone()),
             (X_CODEX_WINDOW_ID_HEADER.to_string(), self.window_id.clone()),

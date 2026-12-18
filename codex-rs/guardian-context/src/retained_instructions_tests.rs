@@ -463,15 +463,7 @@ impl crate::SectionHistory for RetainedTranscript {
     }
     fn items_with_sources(
         &self,
-    ) -> Box<
-        dyn Iterator<
-                Item = (
-                    &codex_protocol::models::ResponseItem,
-                    Option<&codex_history::RetainedSource>,
-                ),
-            > + Send
-            + '_,
-    > {
+    ) -> Box<dyn Iterator<Item = crate::SectionHistoryItem<'_>> + Send + '_> {
         Box::new(self.messages.iter().map(|envelope| {
             (
                 &envelope.item,
@@ -479,6 +471,7 @@ impl crate::SectionHistory for RetainedTranscript {
                     .metadata
                     .as_ref()
                     .and_then(|metadata| metadata.retained_source.as_ref()),
+                envelope.metadata.as_ref(),
             )
         }))
     }
@@ -846,7 +839,7 @@ fn transcript_original_requires_complete_source_proof_and_survives_budgeting() {
             .filter(|section| section.id == "conversation_transcript")
             .flat_map(|section| match &section.delivery {
                 SectionDelivery::UserContent(items) => items.as_slice(),
-                SectionDelivery::Message(_) => &[],
+                SectionDelivery::Message(_) | SectionDelivery::DeveloperEntries(_) => &[],
             })
             .filter_map(|item| item.source.as_ref().map(|source| &source.id))
             .collect::<Vec<_>>();

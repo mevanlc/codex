@@ -42,7 +42,7 @@ pub(crate) struct StatusLine(StatusContent);
 #[derive(Clone, Debug, PartialEq)]
 enum StatusContent {
     Native(CachedLayout<Arc<NativeStatusLine>, NativeLayout>),
-    Extension(CachedLayout<Arc<PreparedUiTree>, u16>),
+    Extension(PreparedUiTree),
 }
 
 #[derive(Debug, PartialEq)]
@@ -128,9 +128,7 @@ impl<C: PartialEq, L> PartialEq for CachedLayout<C, L> {
 
 impl From<UiTree> for StatusLine {
     fn from(tree: UiTree) -> Self {
-        Self(StatusContent::Extension(CachedLayout::new(Arc::new(
-            tree.prepare(),
-        ))))
+        Self(StatusContent::Extension(tree.prepare()))
     }
 }
 
@@ -247,9 +245,7 @@ impl StatusLine {
                     rows.len().max(1).min(usize::from(bounds.height)) as u16
                 }
             },
-            StatusContent::Extension(extension) => {
-                *extension.get(bounds, |tree| tree.measure(bounds).height)
-            }
+            StatusContent::Extension(extension) => extension.measure(bounds).height,
         }
     }
 
@@ -280,7 +276,7 @@ impl StatusLine {
             StatusContent::Extension(extension) => {
                 let plain_style =
                     (focus == StatusLineFocus::Unfocused).then(|| Style::reset().dim());
-                with_syntax_theme(|theme| extension.content.render(area, theme, buf, plain_style));
+                with_syntax_theme(|theme| extension.render(area, theme, buf, plain_style));
             }
         }
     }

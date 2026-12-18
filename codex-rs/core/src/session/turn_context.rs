@@ -1,6 +1,8 @@
 mod continuation_cyber_access_program;
 
-pub use continuation_cyber_access_program::ContinuationCyberAccessProgram;
+use continuation_cyber_access_program::ContinuationCyberAccessProgram;
+pub(crate) use continuation_cyber_access_program::PredictionSource;
+pub(crate) use continuation_cyber_access_program::record_prediction_source;
 
 use super::step_settings::ResolvedStepSettings;
 use super::token_budget::has_explicit_settings;
@@ -26,6 +28,7 @@ use codex_core_plugins::TrustedPluginRoots;
 use codex_exec_server::Environment;
 use codex_exec_server::ExecutorFileSystem;
 use codex_extension_api::SelectedPluginSnapshot;
+use codex_extension_api::SessionIsolation;
 use codex_file_system::EnvironmentAccess;
 use codex_file_system::FileSystemEnvironmentAccessor;
 use codex_file_system::FileSystemSandboxContext;
@@ -366,8 +369,8 @@ pub(crate) struct NewTurnContextOptions {
     pub(crate) final_output_json_schema: Option<Value>,
     pub(crate) prompt_cache_ttl: Option<crate::PromptCacheTtl>,
     pub(crate) cyber_access_program: Option<CyberAccessProgram>,
-    pub(crate) helper_admission: Option<crate::agent::helper_daybreak::turn::HelperTurnAdmission>,
-    pub(crate) goal_daybreak: Option<crate::GoalDaybreakSnapshot>,
+    pub(crate) daybreak_admission:
+        Option<crate::agent::helper_daybreak::turn::DaybreakTurnAdmission>,
 }
 
 /// Unrecorded input shared with cleanup, even after the active task is detached.
@@ -378,7 +381,9 @@ struct PendingInitialInput(Vec<TurnInput>);
 #[derive(Debug)]
 pub struct TurnContext {
     pub(crate) sub_id: String,
-    client_turn_id: Option<String>,
+    /// Last history append before admission. Steers and tool outputs receive later sequences.
+    pub(crate) history_sequence_at_start: u64,
+    pub(crate) client_turn_id: Option<String>,
     pub(crate) trace_id: Option<String>,
     /// Call state at turn creation; model requests use the `StepContext` snapshot.
     pub(crate) realtime_active: bool,
@@ -433,6 +438,7 @@ pub struct TurnContext {
     pub(crate) extension_data: Arc<codex_extension_api::ExtensionData>,
     pub(crate) turn_timing_state: Arc<TurnTimingState>,
     pub(crate) terminal_error: Arc<Mutex<Option<ErrorEvent>>>,
+    pub(super) retained_prompts: Arc<std::sync::OnceLock<crate::elicitation::Pause>>,
     /// Shares the session-owned store; session approvals remain live across turns.
     session_grants: Arc<StdMutex<HashMap<String, AdditionalPermissionProfile>>>,
     /// Retained by background cells so a later active turn cannot replace their grants.
@@ -450,8 +456,8 @@ enum TurnContextBuildMode {
     /// Used for execution and initial context creation.
     Full,
 
-    /// Prepares startup resources with normal skill discovery, without updating
-    /// shared model/multi-agent metadata.
+    /// Prepares the model connection or reviewer without updating shared model/multi-agent metadata.
+    /// Warm-ups use tool definitions and existing history, so they can skip host skill discovery.
     StartupPrewarm,
 
     /// Captures recording settings without updating shared model/multi-agent metadata
@@ -496,6 +502,7 @@ impl TurnContext {
 
         Self {
             sub_id,
+            history_sequence_at_start: self.history_sequence_at_start,
             client_turn_id: None,
             trace_id: current_span_trace_id(),
             realtime_active: self.realtime_active,
@@ -534,6 +541,7 @@ impl TurnContext {
             extension_data,
             turn_timing_state: Arc::new(TurnTimingState::default()),
             terminal_error: Arc::new(Mutex::new(None)),
+            retained_prompts: Arc::default(),
             session_grants: Arc::clone(&self.session_grants),
             turn_grants: Arc::default(),
             server_model_warning_emitted: AtomicBool::new(false),
@@ -643,6 +651,11 @@ impl TurnContext {
             initiating_agent_path: self.turn_metadata_state.initiating_agent_path().cloned(),
             root_turn_id: self.turn_metadata_state.root_turn_id(),
         }
+    }
+
+    /// The noninteractive exec client cancels all elicitations.
+    pub(crate) fn supports_elicitation(&self) -> bool {
+        self.app_server_client_name.as_deref() != Some("codex_exec")
     }
 
     /// Captures current model metadata without preparing a step.
@@ -960,6 +973,7 @@ impl TurnContext {
 
         Self {
             sub_id: self.sub_id.clone(),
+            history_sequence_at_start: self.history_sequence_at_start,
             client_turn_id: self.client_turn_id.clone(),
             trace_id: self.trace_id.clone(),
             realtime_active: self.realtime_active,
@@ -999,6 +1013,7 @@ impl TurnContext {
             extension_data: Arc::clone(&self.extension_data),
             turn_timing_state: Arc::clone(&self.turn_timing_state),
             terminal_error: Arc::clone(&self.terminal_error),
+            retained_prompts: Arc::clone(&self.retained_prompts),
             session_grants: Arc::clone(&self.session_grants),
             turn_grants: Arc::clone(&self.turn_grants),
             server_model_warning_emitted: AtomicBool::new(
@@ -1161,6 +1176,7 @@ impl Session {
     #[allow(clippy::too_many_arguments)]
     #[instrument(name = "turn_context.make", level = "trace", skip_all)]
     pub(crate) fn make_turn_context(
+        &self,
         thread_id: ThreadId,
         session_id: SessionId,
         session_grants: Arc<StdMutex<HashMap<String, AdditionalPermissionProfile>>>,
@@ -1184,10 +1200,20 @@ impl Session {
         let available_models = models_manager.try_list_models().unwrap_or_default();
 
         let mut per_turn_config = per_turn_config;
-        let configured_token_budget = per_turn_config.token_budget.clone();
-        let use_model_token_budget_defaults =
-            per_turn_config.features.enabled(Feature::TokenBudget)
-                && !has_explicit_settings(&per_turn_config);
+        let use_model_token_budget_defaults = self.isolation != SessionIsolation::Explicit
+            && per_turn_config.features.enabled(Feature::TokenBudget)
+            && !has_explicit_settings(&per_turn_config);
+        let mut configured_token_budget = per_turn_config.token_budget.take();
+        // Both the config layers and the model catalog can supply instruction text.
+        if self.isolation == SessionIsolation::Explicit
+            && let Some(budget) = &mut configured_token_budget
+        {
+            budget.guidance_message = None;
+            budget.reminder_message_template =
+                TokenBudgetConfig::default().reminder_message_template;
+            budget.auto_compact_fallback_prompt = None;
+            budget.auto_compact_fallback_buffer_tokens = None;
+        }
         per_turn_config.token_budget = resolve_token_budget(
             configured_token_budget.as_ref(),
             use_model_token_budget_defaults,
@@ -1245,6 +1271,7 @@ impl Session {
         extension_data.insert(skills_snapshot);
         TurnContext {
             sub_id,
+            history_sequence_at_start: 0,
             client_turn_id: None,
             trace_id: current_span_trace_id(),
             realtime_active: false,
@@ -1282,6 +1309,7 @@ impl Session {
             extension_data,
             turn_timing_state: Arc::new(TurnTimingState::default()),
             terminal_error: Arc::new(Mutex::new(None)),
+            retained_prompts: Arc::default(),
             session_grants,
             turn_grants: Arc::default(),
             server_model_warning_emitted: AtomicBool::new(false),
@@ -1441,22 +1469,28 @@ impl Session {
                 &session_configuration.model_info_overrides,
             )
             .await;
-        let multi_agent_version = match build_mode {
-            TurnContextBuildMode::Full => {
-                // Only execution and initial context creation publish model metadata.
-                self.services
-                    .thread_extension_data
-                    .insert_arc(Arc::clone(&model_info.model));
-                self.resolve_multi_agent_version_for_model(&model_info, &per_turn_config)
-            }
-            TurnContextBuildMode::StartupPrewarm | TurnContextBuildMode::InjectItems => {
-                per_turn_config.multi_agent_version_for_model(
-                    self.multi_agent_version()
-                        .or(model_info.multi_agent_version),
-                )
-            }
+        let full_context = matches!(build_mode, TurnContextBuildMode::Full);
+        if full_context {
+            // Only execution and initial context creation publish model metadata.
+            self.services
+                .thread_extension_data
+                .insert_arc(Arc::clone(&model_info.model));
+        }
+        let multi_agent_version = if self.isolation == SessionIsolation::Explicit {
+            MultiAgentVersion::Disabled
+        } else if full_context {
+            self.resolve_multi_agent_version_for_model(&model_info, &per_turn_config)
+        } else {
+            per_turn_config.multi_agent_version_for_model(
+                self.multi_agent_version()
+                    .or(model_info.multi_agent_version),
+            )
         };
-        let plugins_input = per_turn_config.plugins_config_input();
+        let plugins_input = per_turn_config.plugins_config_input().with_skill_catalog(
+            (per_turn_config.include_skill_instructions
+                && per_turn_config.uses_grouped_skill_catalog(&model_info))
+            .then(|| per_turn_config.cwd.clone()),
+        );
         let plugin_outcome = self
             .services
             .plugins_manager
@@ -1467,7 +1501,8 @@ impl Session {
             &plugin_outcome,
             per_turn_config.codex_home.as_path(),
         );
-        let skill_discovery = if matches!(build_mode, TurnContextBuildMode::InjectItems)
+        let skill_discovery = if !full_context
+            || self.isolation == SessionIsolation::Explicit
             || crate::guardian::is_basic_session_source(&session_configuration.session_source)
             || (per_turn_config
                 .features
@@ -1521,7 +1556,7 @@ impl Session {
             Arc::new(model_info),
             &self.features,
         ));
-        let mut turn_context: TurnContext = Self::make_turn_context(
+        let mut turn_context: TurnContext = self.make_turn_context(
             self.thread_id(),
             self.session_id(),
             Arc::clone(&self.services.granted_permissions_by_environment_id),
@@ -1552,6 +1587,11 @@ impl Session {
             overridden_direct_only_tool_namespaces;
         turn_context.code_mode_available = self.services.code_mode_service.is_available();
         turn_context.extension_data.insert(trusted_plugin_roots);
+        if !plugin_outcome.skill_catalog.plugins.is_empty() {
+            turn_context
+                .extension_data
+                .insert_arc(Arc::clone(&plugin_outcome.skill_catalog));
+        }
         turn_context.active_host_plugin_identities = Some(
             plugin_outcome
                 .plugins()
@@ -1564,6 +1604,7 @@ impl Session {
                 .collect(),
         );
         turn_context.realtime_active = self.conversation.running_state().await.is_some();
+        turn_context.history_sequence_at_start = self.state.lock().await.history.input_sequence();
 
         turn_context.client_turn_id = options.client_turn_id;
         turn_context.final_output_json_schema = options.final_output_json_schema;
@@ -1573,11 +1614,8 @@ impl Session {
         if let Some(program) = ContinuationCyberAccessProgram::capture(self, &turn_context) {
             turn_context.extension_data.insert(program);
         }
-        if let Some(admission) = options.helper_admission {
+        if let Some(admission) = options.daybreak_admission {
             admission.capture_intent(self, &mut turn_context).await;
-        }
-        if let Some(snapshot) = options.goal_daybreak {
-            snapshot.apply(self, &mut turn_context);
         }
         // Tool observers retain this turn's selection even after a later turn starts.
         if let Some(program) = turn_context.cyber_access_program {
@@ -1654,7 +1692,8 @@ impl Session {
             turn_environments,
             NewTurnContextOptions::default(),
             build_mode,
-            self.git_enrichment_policy,
+            // Replay, history injection and shutdown never submit this context to the model.
+            GitEnrichmentPolicy::Skip,
         ))
         .await
     }

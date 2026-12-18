@@ -44,7 +44,9 @@ pub enum SlashCommand {
     Plan,
     Voice,
     Goal,
+    Persistent,
     Agents,
+    Dot,
     Side,
     Btw,
     Copy,
@@ -144,7 +146,9 @@ impl SlashCommand {
             }
             SlashCommand::Plan => "switch to Plan mode",
             SlashCommand::Voice => "start or stop voice; use /voice settings to choose a voice",
+            SlashCommand::Persistent => "enable persistent mode",
             SlashCommand::Goal => "set or view the goal for a long-running task",
+            SlashCommand::Dot => "open your Dot conversation",
             SlashCommand::Agents => "open the agent command center",
             SlashCommand::MultiAgents => "switch between this session's subagents",
             SlashCommand::Side | SlashCommand::Btw => "start a side conversation",
@@ -210,6 +214,7 @@ impl SlashCommand {
             self,
             SlashCommand::Copy
                 | SlashCommand::Archive
+                | SlashCommand::Dot
                 | SlashCommand::Agents
                 | SlashCommand::Export
                 | SlashCommand::Raw
@@ -247,6 +252,7 @@ impl SlashCommand {
             SlashCommand::New
                 | SlashCommand::Clear
                 | SlashCommand::Resume
+                | SlashCommand::Dot
                 | SlashCommand::Agents
                 | SlashCommand::MultiAgents
                 | SlashCommand::Quit
@@ -311,6 +317,7 @@ impl SlashCommand {
             | SlashCommand::Stop
             | SlashCommand::App
             | SlashCommand::Goal
+            | SlashCommand::Persistent
             | SlashCommand::Voice
             | SlashCommand::Mcp
             | SlashCommand::Apps
@@ -326,6 +333,7 @@ impl SlashCommand {
             | SlashCommand::Btw => true,
             SlashCommand::Rollout => true,
             SlashCommand::TestApproval => true,
+            SlashCommand::Dot => true,
             SlashCommand::Agents | SlashCommand::MultiAgents => true,
             SlashCommand::Config | SlashCommand::Theme | SlashCommand::Pets => false,
         }

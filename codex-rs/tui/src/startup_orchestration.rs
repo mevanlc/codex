@@ -29,6 +29,7 @@ pub(super) async fn run_main_inner(
     arg0_paths: Arg0DispatchPaths,
     loader_overrides: LoaderOverrides,
     mut explicit_remote_endpoint: Option<RemoteAppServerEndpoint>,
+    motion_ready: impl std::future::Future<Output = std::io::Result<crate::motion::MotionMode>>,
 ) -> std::io::Result<AppExitInfo> {
     if cli.x_no_mcp && (explicit_remote_endpoint.is_some() || cli.agents_overview) {
         return Err(std::io::Error::other(
@@ -216,7 +217,31 @@ pub(super) async fn run_main_inner(
         cli_kv_overrides.push(("web_search".into(), "live".into()));
     }
 
-    if !std::io::stdin().is_terminal() || !std::io::stdout().is_terminal() {
+    let interactive = std::io::stdin().is_terminal() && std::io::stdout().is_terminal();
+    let implicit_connection = !cli.cloud.enabled && explicit_remote_endpoint.is_none();
+    if !cli.skip_migration_hint
+        && let Some(hint) = override_usage.tui_migration_hint()
+    {
+        startup_recovery::remember_migration_hint(hint);
+    }
+    let may_reconnect = implicit_connection && overrides_block_initial_discovery;
+    let hint_on_stderr = cli.agents_overview || !interactive;
+    let finish_migration_hint = |can_reconnect: bool| {
+        if can_reconnect
+            && override_usage.contains("log_dir")
+            && let Some(mut hint) = startup_recovery::take_migration_hint()
+        {
+            hint.push_str(" If logs stay in the old folder, restart the Codex background server.");
+            startup_recovery::remember_migration_hint(hint);
+        }
+        if hint_on_stderr {
+            startup_recovery::print_migration_hint();
+        }
+    };
+    if !cli.oss {
+        finish_migration_hint(may_reconnect);
+    }
+    if !interactive {
         let validation_target = app_server_target_for_launch(
             cli.cloud.enabled,
             explicit_remote_endpoint.clone(),
@@ -288,6 +313,30 @@ pub(super) async fn run_main_inner(
         .await;
     }
 
+    // Skip launch overrides that a plain resume command cannot reconstruct.
+    // A provider configured with env_key still needs that variable on the next turn.
+    if explicit_remote_endpoint.is_some()
+        || (cli.terminal_resume.is_some()
+            && dirs::home_dir().is_none_or(|home| {
+                !crate::app::terminal_resume::uses_default_home(&codex_home, &home)
+            }))
+        || workload_identity_selected
+        || cli.oss
+        || cli.config_profile_v2.is_some()
+        || cli.sandbox_mode.is_some()
+        || cli.approval_policy.is_some()
+        || cli.initial_approval_preset.is_some()
+        || cli.dangerously_bypass_approvals_and_sandbox
+        || !cli.add_dir.is_empty()
+        || !cli_kv_overrides.is_empty()
+        || !loader_overrides_are_default(&launch_loader_overrides)
+        || strict_config
+        || cli.bypass_hook_trust
+        || std::env::var_os(codex_exec_server::CODEX_EXEC_SERVER_URL_ENV_VAR).is_some()
+    {
+        cli.terminal_resume = None;
+    }
+
     let reuse_implicit_local_daemon = daemon_exclusion.is_none();
     let initial_screen = if cli.resume_picker || cli.fork_picker || cli.agents_overview {
         startup_draft::StartupDraftInitialScreen::SessionPicker
@@ -355,6 +404,7 @@ pub(super) async fn run_main_inner(
         loader_overrides.clone(),
         cli_kv_overrides.clone(),
         config_cwd,
+        motion_ready,
     )
     .await
     .map_err(|err| {
@@ -370,17 +420,29 @@ pub(super) async fn run_main_inner(
             err
         }
     })?;
-    let resolution = if std::io::stdin().is_terminal() && std::io::stdout().is_terminal() {
+    // Without a chat panel we must print before the terminal redirects stderr.
+    // Only recommend a restart if we already know the OSS provider supports a daemon.
+    if cli.oss && hint_on_stderr {
+        let provider = resolve_oss_provider(
+            cli.oss_provider.as_deref(),
+            &presentation.bootstrap_config.config_toml,
+        );
+        finish_migration_hint(
+            may_reconnect
+                && provider
+                    .as_deref()
+                    .is_some_and(daemon_startup::is_builtin_oss_provider),
+        );
+    }
+    let bootstrap_auth = bootstrap_auth_config(&codex_home, &presentation.bootstrap_config)?;
+    let resolution = if interactive {
         codex_cloud_config::ensure_config_server_login(
-            embedded_network_policy.bind_bootstrap_auth(bootstrap_auth_config(
-                &codex_home,
-                &presentation.bootstrap_config,
-            )?),
+            embedded_network_policy.bind_bootstrap_auth(bootstrap_auth.clone()),
             presentation
                 .bootstrap_config
                 .config_layer_stack
                 .requirements_toml(),
-            codex_cloud_config::ConfigServerLoginMethod::Browser,
+            device_login::config_server_login_method,
         )
         .await?
     } else {
@@ -430,7 +492,6 @@ pub(super) async fn run_main_inner(
         screen,
     )?;
 
-    let implicit_connection = !cli.cloud.enabled && explicit_remote_endpoint.is_none();
     let default_daemon = if implicit_connection && reuse_implicit_local_daemon {
         startup_draft
             .run_until(maybe_probe_default_daemon_socket(&codex_home))
@@ -520,10 +581,8 @@ pub(super) async fn run_main_inner(
                     lmstudio_status,
                     ollama_status,
                 } => {
-                    startup_draft.flush_pending_events().await?;
                     startup_draft
-                        .tui_mut()
-                        .with_restored(crate::tui::TerminalHandoff::Restore, || {
+                        .with_picker(|| {
                             oss_selection::select_oss_provider(lmstudio_status, ollama_status)
                         })
                         .await?
@@ -549,6 +608,10 @@ pub(super) async fn run_main_inner(
     let custom_oss_provider = model_provider_override
         .as_deref()
         .is_some_and(|provider| !daemon_startup::is_builtin_oss_provider(provider));
+    let overrides_block_discovery = may_reconnect && !custom_oss_provider;
+    if cli.oss && !hint_on_stderr {
+        finish_migration_hint(overrides_block_discovery);
+    }
     if implicit_connection && daemon_exclusion.is_none() && custom_oss_provider {
         daemon_exclusion = Some(daemon_startup::CUSTOM_OSS_PROVIDER_EXCLUSION);
         app_server_target = AppServerTarget::Embedded;
@@ -613,14 +676,17 @@ pub(super) async fn run_main_inner(
         LocalSettings::from_layers(&config.codex_home, &config.config_layer_stack)?;
     startup_draft.apply_settings(&local_settings, config.cwd.as_path());
 
+    // Workspace policy can change the backend for requests, but not its own discovery URL.
+    let policy_auth = app_server_target.auth_config_for_cloud_loader(AuthConfig {
+        chatgpt_base_url: bootstrap_auth.chatgpt_base_url,
+        ..config.auth_config()
+    });
     let mut cloud_config_bundle = if workload_identity_selected {
         cloud_config_bundle
     } else {
         startup_draft
             .run_until(managed_config_bundle_loader_for_storage(
-                embedded_network_policy.bind_bootstrap_auth(
-                    app_server_target.auth_config_for_cloud_loader(config.auth_config()),
-                ),
+                embedded_network_policy.bind_bootstrap_auth(policy_auth.clone()),
                 config.config_layer_stack.requirements_toml(),
                 /*enable_codex_api_key_env*/ false,
                 cloud_config_bundle.config_server_resolution(),
@@ -660,8 +726,6 @@ pub(super) async fn run_main_inner(
         && implicit_connection
         && !cli.no_daemon
         && !app_server_target.uses_remote_workspace();
-    let overrides_block_discovery =
-        implicit_connection && overrides_block_initial_discovery && !custom_oss_provider;
     let wizard_possible = auto_start_daemon
         && (daemon_exclusion.is_none() || overrides_block_discovery)
         && [Feature::GcpSetupWizard, Feature::GatewaySetupWizard]
@@ -956,8 +1020,9 @@ pub(super) async fn run_main_inner(
 
     set_default_client_residency_requirement(config.enforce_residency.value());
 
-    // The initial approval preset is validated against the selected thread's config.
-    if cli.initial_approval_preset.is_none()
+    // Resume verifies the actual roots returned by the server, including read-only ones.
+    if !(cli.resume_picker || cli.resume_last || cli.resume_session_id.is_some())
+        && cli.initial_approval_preset.is_none()
         && let Some(warning) = add_dir_warning_message(
             &cli.add_dir,
             &config.permissions.effective_permission_profile(),
@@ -1021,7 +1086,7 @@ pub(super) async fn run_main_inner(
         let (non_blocking, guard) = non_blocking(log_file);
         let env_filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| {
             EnvFilter::new(
-                "codex_core=info,codex_tui=info,codex_rmcp_client=info,codex_realtime_webrtc=warn",
+                "codex_core=info,codex_plugin_materialization=info,codex_tui=info,codex_rmcp_client=info,codex_realtime_webrtc=warn",
             )
         });
         let file_layer = tracing_subscriber::fmt::layer()
@@ -1119,6 +1184,7 @@ pub(super) async fn run_main_inner(
         overrides,
         cli_kv_overrides,
         cloud_config_bundle,
+        policy_auth.chatgpt_base_url,
         feedback,
         log_db,
         state_db,

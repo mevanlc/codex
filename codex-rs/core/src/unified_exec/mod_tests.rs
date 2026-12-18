@@ -122,6 +122,8 @@ async fn exec_command_with_tty(
                     .environment()
                     .as_ref(),
             )
+            .await?
+            .check_for_early_sandbox_denial()
             .await?,
     );
     let context = UnifiedExecContext::new(
@@ -303,6 +305,7 @@ async fn blocking_terminate_unified_process(
             },
             OutputDrainPolicy::WaitForOutputClosure,
         )
+        .check_for_early_sandbox_denial()
         .await?,
     ))
 }
@@ -687,7 +690,7 @@ async fn terminating_during_stdin_poll_returns_exited_response(
     let (session, turn) = test_session_and_turn().await;
     let manager = &session.services.unified_exec_manager;
     let process_id = manager.allocate_process_id().await;
-    let (terminate_started_tx, _terminate_started_rx) = watch::channel(false);
+    let (terminate_started_tx, mut terminate_started_rx) = watch::channel(false);
     let allow_terminate = Arc::new(Notify::new());
     let process = blocking_terminate_unified_process(
         process_id,
@@ -770,8 +773,14 @@ async fn terminating_during_stdin_poll_returns_exited_response(
     } else {
         manager.release_process_id(process_id).await;
     }
+    process.terminate_gracefully().await;
+    tokio::time::timeout(
+        Duration::from_secs(2),
+        terminate_started_rx.wait_for(|started| *started),
+    )
+    .await??;
+    assert!(!process.cancellation_token().is_cancelled());
     allow_terminate.notify_one();
-    process.terminate_confirmed().await?;
 
     let output = tokio::time::timeout(Duration::from_secs(2), poll_task)
         .await
@@ -1199,7 +1208,7 @@ async fn user_background_shell_uses_shared_terminal_with_pipe_input() -> anyhow:
         write_stdin(&session, &turn, process_id, "hello\n", 1_000),
     )
     .await;
-    manager.terminate_all_processes().await;
+    manager.terminate_all_processes(/*graceful*/ false).await;
     let output = output??;
     assert!(
         output.raw_output.text.contains("received:hello"),
@@ -1300,7 +1309,7 @@ async fn user_background_shell_stdin_retains_full_access_authority() -> anyhow::
         assert!(entry.stdin_approval(&context, "", false)?.is_none());
         entry.stdin_approval(&context, "new input\n", false)?
     };
-    manager.terminate_all_processes().await;
+    manager.terminate_all_processes(/*graceful*/ false).await;
     let (action, reason) = review.expect("full-access input needs review");
     assert!(matches!(
         action,

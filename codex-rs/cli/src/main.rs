@@ -185,6 +185,9 @@ enum Subcommand {
     Completion(CompletionCommand),
 
     /// Update Codex to the latest version.
+    ///
+    /// If automatic updates are enabled, this also updates the managed background
+    /// server. Restarting the server may interrupt active or queued work.
     Update,
 
     /// Diagnose local Codex installation, config, auth, and runtime health.
@@ -570,6 +573,9 @@ struct LogoutCommand {
 #[derive(Debug, Parser)]
 struct AppServerCommand {
     #[command(flatten)]
+    server_startup: codex_utils_cli::ServerStartupOptions,
+
+    #[command(flatten)]
     startup_config: codex_app_server::StartupConfigArgs,
 
     /// Load frozen cloud skills from a JSON snapshot instead of a live skill service.
@@ -821,18 +827,30 @@ async fn run_update_action(
     .await
     .map_err(|error| error.context("Could not download the fork installer"))?;
     let selected = codex_app_server_daemon::selected_cli_release();
-    let status = std::process::Command::new(&installer)
-        .current_dir(directory.path())
-        .status()?;
-    anyhow::ensure!(
-        status.success(),
-        "Fork installer failed with status {status}"
-    );
+    run_fork_installer(&installer, directory.path())?;
     if selected.is_some() && codex_app_server_daemon::selected_cli_release() == selected {
         println!("Codex is already up to date.");
     } else {
         println!("Update installed. Restart Codex to use it.");
     }
+    Ok(())
+}
+
+fn run_fork_installer(
+    installer: &std::path::Path,
+    directory: &std::path::Path,
+) -> anyhow::Result<()> {
+    let mut command = std::process::Command::new(std::path::absolute(installer)?);
+    command.current_dir(directory);
+    #[cfg(unix)]
+    command
+        .current_dir("/")
+        .env("TMPDIR", std::path::absolute(directory)?);
+    let status = command.status()?;
+    anyhow::ensure!(
+        status.success(),
+        "Fork installer failed with status {status}"
+    );
     Ok(())
 }
 
@@ -853,9 +871,10 @@ fn resolve_windows_update_command_from_path(
         .ok_or_else(|| anyhow::anyhow!("could not find update command `{command}` on PATH"))
 }
 
-async fn run_update_command() -> anyhow::Result<()> {
+async fn run_update_command(root_config_overrides: &CliConfigOverrides) -> anyhow::Result<()> {
     #[cfg(debug_assertions)]
     {
+        let _ = root_config_overrides;
         anyhow::bail!(
             "`codex update` is not available in debug builds. Install a release build of Codex to use this command."
         );
@@ -868,8 +887,59 @@ async fn run_update_command() -> anyhow::Result<()> {
                 "Could not detect the Codex installation method. Please update manually: https://github.com/mevanlc/codex#install"
             );
         };
-        run_update_action(action, /*cli_executable*/ None).await
+        update_cli_and_daemon(
+            root_config_overrides,
+            run_update_action(action, /*cli_executable*/ None),
+        )
+        .await
     }
+}
+
+#[cfg(any(not(debug_assertions), all(test, unix)))]
+async fn update_cli_and_daemon(
+    root_config_overrides: &CliConfigOverrides,
+    cli_update: impl std::future::Future<Output = anyhow::Result<()>>,
+) -> anyhow::Result<()> {
+    use anyhow::Context;
+
+    // A replacement server would inherit this invocation's executor and credentials.
+    let pending = if codex_login::is_workload_identity_selected() {
+        eprintln!(
+            "Skipping the background server update because this shell uses workload identity."
+        );
+        Ok(None)
+    } else if codex_login::read_codex_access_token_from_env().is_some() {
+        eprintln!("Skipping the background server update because CODEX_ACCESS_TOKEN is set.");
+        Ok(None)
+    } else if std::env::var_os(codex_exec_server::CODEX_EXEC_SERVER_URL_ENV_VAR).is_some() {
+        eprintln!("Skipping the background server update because CODEX_EXEC_SERVER_URL is set.");
+        Ok(None)
+    } else {
+        // Capture daemon update eligibility before replacing the CLI.
+        codex_app_server_daemon::CliUpdate::pending().await
+    };
+    cli_update.await?;
+    async {
+        let Some(update) = pending? else {
+            return Ok::<_, anyhow::Error>(());
+        };
+        eprintln!("Updating the background server...");
+        let cli_overrides = root_config_overrides
+            .parse_overrides()
+            .map_err(anyhow::Error::msg)?;
+        let config = ConfigBuilder::default()
+            .without_project_context()
+            .cli_overrides(cli_overrides)
+            .build()
+            .await?;
+        let factory = updater_http_client_factory(Ok(config))?;
+        if let Some(output) = update.run(factory).await? {
+            println!("{}", output.message);
+        }
+        Ok(())
+    }
+    .await
+    .context("CLI update succeeded, but the background server update failed. Run `codex app-server daemon update` or use `/daemon` in Codex to retry. If the server failed to restart, run `codex app-server daemon start`.")
 }
 
 fn run_execpolicycheck(cmd: ExecPolicyCheckCommand) -> anyhow::Result<()> {
@@ -1012,6 +1082,8 @@ fn stage_str(stage: Stage) -> &'static str {
 
 fn main() -> anyhow::Result<()> {
     codex_build_info::initialize!();
+    // arg0_dispatch strips the credential before any helpers or threads start.
+    let resume_token = std::env::var(codex_arg0::TERMINAL_RESUME_TOKEN_ENV).ok();
     let remote_control_disabled = codex_app_server::take_remote_control_disabled_env();
     arg0_dispatch_or_else(move |arg0_paths: Arg0DispatchPaths| async move {
         #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -1026,7 +1098,8 @@ fn main() -> anyhow::Result<()> {
                 .await;
         }
         // Finish polling the large subcommand dispatcher before polling interactive TUI events.
-        if let Some(tui) = Box::pin(dispatch_cli(arg0_paths, remote_control_disabled)).await? {
+        let dispatch = dispatch_cli(arg0_paths, remote_control_disabled, resume_token);
+        if let Some(tui) = Box::pin(dispatch).await? {
             tui.await?;
         }
         Ok(())
@@ -1048,6 +1121,7 @@ fn ssh_stdout() -> anyhow::Result<tokio::fs::File> {
 async fn dispatch_cli(
     arg0_paths: Arg0DispatchPaths,
     remote_control_disabled: bool,
+    resume_token: Option<String>,
 ) -> anyhow::Result<Option<impl Future<Output = anyhow::Result<()>>>> {
     let mut cli = config_override_args::try_parse_from(std::env::args_os())
         .unwrap_or_else(|error| error.exit());
@@ -1066,11 +1140,14 @@ async fn dispatch_cli(
         anyhow::bail!("Cloud does not support fork");
     }
     reject_unsupported_worktree_for_subcommand(cli.interactive.shared.worktree, &cli.subcommand)?;
-    if !matches!(&cli.subcommand, Some(Subcommand::AppServer(_))) {
+    let server_validation = if let Some(Subcommand::AppServer(server)) = &cli.subcommand {
+        config_override_args::validate_server_overrides(server, &cli.config_overrides)
+    } else {
         cli.interactive.shared.override_usage =
             codex_utils_cli::OverrideUsage::capture(&cli.config_overrides)
                 .map_err(anyhow::Error::msg)?;
-    }
+        Ok(())
+    };
     config_override_args::expand_flags(&mut cli)?;
     let MultitoolCli {
         config_overrides: mut root_config_overrides,
@@ -1124,7 +1201,8 @@ async fn dispatch_cli(
         profile_v2_for_subcommand(&interactive, subcommand)?;
     }
 
-    let launch_tui = move |interactive, remote, auth_token_env, arg0_paths| async move {
+    let launch_tui = move |mut interactive: TuiCli, remote, auth_token_env, arg0_paths| async move {
+        interactive.configure_terminal_resume(resume_token);
         let exit_info =
             run_interactive_tui(interactive, remote, auth_token_env, arg0_paths).await?;
         handle_app_exit(exit_info, daemon_cli_executable.as_deref()).await
@@ -1227,7 +1305,11 @@ async fn dispatch_cli(
                 root_config_overrides.clone(),
             );
             // Keep the exec future out of the shared dispatcher's stack frame.
-            Box::pin(codex_exec::run_main(exec_cli, arg0_paths.clone())).await?;
+            if let Err(err) = Box::pin(codex_exec::run_main(exec_cli, arg0_paths.clone())).await {
+                // Dropping the runtime can wait forever for a timed-out filesystem read.
+                let _ = writeln!(std::io::stderr(), "Error: {err:?}");
+                std::process::exit(1);
+            }
         }
         Some(Subcommand::Review(ReviewCommand {
             strict_config,
@@ -1294,6 +1376,7 @@ async fn dispatch_cli(
         }
         Some(Subcommand::AppServer(app_server_cli)) => {
             let AppServerCommand {
+                server_startup,
                 startup_config,
                 cloud_skills_snapshot,
                 subcommand,
@@ -1307,7 +1390,15 @@ async fn dispatch_cli(
                 analytics_default_enabled,
                 auth,
             } = app_server_cli;
+            let log_dir_requested = server_startup.log_dir_requested();
             let strict_config = app_server_strict_config || root_strict_config;
+            if subcommand.is_some() {
+                anyhow::ensure!(
+                    server_startup == codex_utils_cli::ServerStartupOptions::default(),
+                    "server startup flags require a direct `codex app-server` launch. For a managed daemon, set these options in config.toml."
+                );
+            }
+            let legacy_option_warnings = server_startup.apply(&mut root_config_overrides);
             reject_strict_config_for_app_server_subcommand(strict_config, subcommand.as_ref())?;
             reject_remote_mode_for_app_server_subcommand(
                 root_remote.as_deref(),
@@ -1321,7 +1412,7 @@ async fn dispatch_cli(
                 );
                 codex_app_server::print_startup_config(
                     arg0_paths,
-                    root_config_overrides,
+                    server_validation.map(|()| root_config_overrides),
                     LoaderOverrides::default(),
                     strict_config,
                     startup_config,
@@ -1329,6 +1420,7 @@ async fn dispatch_cli(
                 .await?;
                 return Ok(None);
             }
+            server_validation.map_err(anyhow::Error::msg)?;
             match subcommand {
                 None => {
                     let transport = if stdio {
@@ -1346,6 +1438,8 @@ async fn dispatch_cli(
                         let _ = codex_app_server_daemon::maintain_stderr_log();
                     }
                     let runtime_options = codex_app_server::AppServerRuntimeOptions {
+                        log_dir_requested,
+                        legacy_option_warnings,
                         cloud_skills_snapshot,
                         code_mode_host_transport: code_mode_host.into(),
                         managed_daemon,
@@ -1786,7 +1880,7 @@ async fn dispatch_cli(
                 root_remote_auth_token_env.as_deref(),
                 "update",
             )?;
-            run_update_command().await?;
+            run_update_command(&root_config_overrides).await?;
         }
         Some(Subcommand::Doctor(doctor_cli)) => {
             reject_remote_mode_for_subcommand(
@@ -2190,6 +2284,7 @@ async fn run_debug_prompt_input_command(
     codex_skills_extension::install(&mut extensions, |config: &Config| {
         codex_skills_extension::SkillsExtensionConfig {
             include_instructions: config.include_skill_instructions,
+            catalog_layout: config.skill_catalog_layout,
             catalog_deltas_enabled: config
                 .features
                 .enabled(codex_features::Feature::SkillCatalogDeltas),
@@ -2562,8 +2657,11 @@ async fn run_interactive_tui(
         }
     }
     let start_tui = || {
+        let attempt = interactive.clone();
+        // Only a local database failure can retry, after the TUI has flushed its warning.
+        interactive.skip_migration_hint = true;
         codex_tui::run_main(
-            interactive.clone(),
+            attempt,
             arg0_paths.clone(),
             codex_config::LoaderOverrides::default(),
             remote_endpoint.clone(),
@@ -3849,7 +3947,7 @@ enabled = true
                         "--remote".to_string(),
                         "wss://example.com:443/".to_string(),
                     ],
-                    stop_hint: "press ctrl + x".to_string(),
+                    stop_hint: Some("press ctrl + x".to_string()),
                 });
                 Ok(exit_info)
             },
@@ -3957,7 +4055,7 @@ enabled = true
         Token usage: total=2 input=0 output=2
         To continue this session, run:
           codex resume 123e4567-e89b-12d3-a456-426614174000
-        Or run codex resume and select my-thread.
+        Or run codex resume --all and select my-thread.
         ");
     }
 
@@ -3974,7 +4072,7 @@ enabled = true
                 "Token usage: total=2 input=0 output=2",
                 "To continue this session, run:",
                 "  \u{1b}[36mcodex resume 123e4567-e89b-12d3-a456-426614174000\u{1b}[39m",
-                "Or run \u{1b}[36mcodex resume\u{1b}[39m and select \u{1b}[36mmy-thread\u{1b}[39m.",
+                "Or run \u{1b}[36mcodex resume --all\u{1b}[39m and select \u{1b}[36mmy-thread\u{1b}[39m.",
             ]
         );
     }

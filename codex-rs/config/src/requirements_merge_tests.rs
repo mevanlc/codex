@@ -70,6 +70,12 @@ fn merge_unset_fields_copies_every_field_and_sets_sources() {
             service_tier: Some("fast".to_string()),
         }),
     };
+    let workspace_announcements = vec![WorkspaceAnnouncementToml {
+        id: "maintenance".to_string(),
+        message: "Scheduled maintenance on Friday.".to_string(),
+        title: None,
+        button_label: None,
+    }];
     let sqlite_home = AbsolutePathBuf::try_from(std::env::temp_dir().join("managed-state"))
         .expect("managed sqlite home should be absolute");
     let log_dir = AbsolutePathBuf::try_from(std::env::temp_dir().join("managed-logs"))
@@ -105,6 +111,7 @@ fn merge_unset_fields_copies_every_field_and_sets_sources() {
         log_dir: Some(log_dir.clone()),
         model_catalog_json: Some(model_catalog_json.clone()),
         model_provider: Some("gateway".to_string()),
+        allowed_model_providers: Some(vec![]),
         model_providers: Some(HashMap::new()),
         check_for_update_on_startup: Some(false),
         allow_login_shell: Some(false),
@@ -129,6 +136,7 @@ fn merge_unset_fields_copies_every_field_and_sets_sources() {
         hooks: None,
         mcp_servers: None,
         plugins: None,
+        workspace_announcements: Some(workspace_announcements.clone()),
         marketplaces: None,
         otel: Some(Box::new(OtelRequirementsToml {
             environment: Some("managed".to_string()),
@@ -152,6 +160,7 @@ fn merge_unset_fields_copies_every_field_and_sets_sources() {
     assert_eq!(
         target,
         ConfigRequirementsWithSources {
+            gateway_enrolled: false,
             config_server: None,
             allowed_login_methods: Some(Sourced::new(
                 vec![ForcedLoginMethod::Chatgpt],
@@ -177,6 +186,7 @@ fn merge_unset_fields_copies_every_field_and_sets_sources() {
             log_dir: Some(Sourced::new(log_dir, source.clone())),
             model_catalog_json: Some(Sourced::new(model_catalog_json, source.clone())),
             model_provider: Some(Sourced::new("gateway".to_string(), source.clone())),
+            allowed_model_providers: Some(Sourced::new(vec![], source.clone())),
             model_providers: Some(Sourced::new(HashMap::new(), source.clone())),
             check_for_update_on_startup: Some(Sourced::new(/*value*/ false, source.clone(),)),
             allow_login_shell: Some(Sourced::new(/*value*/ false, source.clone())),
@@ -218,6 +228,7 @@ fn merge_unset_fields_copies_every_field_and_sets_sources() {
             hooks: None,
             mcp_servers: None,
             plugins: None,
+            workspace_announcements: Some(Sourced::new(workspace_announcements, source.clone())),
             marketplaces: None,
             otel: Some(Box::new(Sourced::new(
                 OtelRequirementsToml {

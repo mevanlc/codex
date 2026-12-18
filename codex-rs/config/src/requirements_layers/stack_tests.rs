@@ -69,6 +69,50 @@ fn empty_layers_compose_to_none() {
 }
 
 #[test]
+fn higher_priority_workspace_announcements_replace_the_list_in_file_order() {
+    let low = r#"workspace_announcements = [{ id = "old", message = "Old notice" }]"#;
+    let message = "é".repeat(500);
+    let title = "界".repeat(100);
+    let button_label = "✓".repeat(100);
+    let high = format!(
+        r#"
+[[workspace_announcements]]
+id = "z"
+message = "{message}"
+title = "{title}"
+
+[[workspace_announcements]]
+id = "a"
+message = "Another notice"
+button_label = "{button_label}"
+"#
+    );
+    let composed = compose(vec![layer("low", "Low", low), layer("high", "High", &high)])
+        .expect("compose workspace announcements")
+        .expect("announcements alone are requirements");
+    assert_eq!(
+        composed.workspace_announcements,
+        Some(vec![
+            crate::WorkspaceAnnouncementToml {
+                id: "z".to_string(),
+                message,
+                title: Some(title),
+                button_label: None,
+            },
+            crate::WorkspaceAnnouncementToml {
+                id: "a".to_string(),
+                message: "Another notice".to_string(),
+                title: None,
+                button_label: Some(button_label),
+            },
+        ])
+    );
+
+    let clear = "workspace_announcements = []";
+    assert_composed(low, clear, clear);
+}
+
+#[test]
 fn allow_local_defaults_to_true_after_composition() {
     for (contents, configured, allowed) in [
         ("", None, true),
@@ -1213,6 +1257,7 @@ fn mdm_gateway_replaces_system_enrollment_as_a_unit() {
             r#"
 allow_login_shell = false
 model_provider = "gateway"
+allowed_model_providers = ["gateway"]
 
 [config_server]
 base_url = "https://new.example/team"
@@ -1222,6 +1267,7 @@ base_url = "https://new.example/team"
 name = "Gateway"
 base_url = "https://new.example/team/v1"
 model_catalog_url = "https://new.example/team/v1/models"
+usage_url = "https://new.example/team/v1/usage/me"
 wire_api = "responses"
 requires_openai_auth = false
 [model_providers.gateway.gateway_oauth]
@@ -1229,6 +1275,46 @@ requires_openai_auth = false
 "#
         ))
     );
+}
+
+#[test]
+fn gateway_adds_itself_to_the_winning_list_without_trusting_a_lower_local_file() {
+    let system = RequirementsLayerEntry::from_toml(
+        RequirementSource::SystemRequirementsToml {
+            file: AbsolutePathBuf::from_absolute_path(
+                std::env::temp_dir().join("requirements.toml"),
+            )
+            .unwrap(),
+        },
+        "chatgpt_base_url = 'https://local.example'\nallowed_model_providers = ['local']\n[model_providers.company]\nname = 'Local'\nbase_url = 'https://local.example'",
+    );
+    let cloud = layer(
+        "remote",
+        "Policy",
+        "allowed_model_providers = ['company', 'gateway', 'openai']\n[model_providers.company]\nname = 'Company'",
+    );
+    let policy = compose(vec![system.clone(), cloud.clone(), mdm_gateway()])
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        policy.allowed_model_providers,
+        Some(vec!["gateway".into(), "company".into(), "openai".into()])
+    );
+    assert_eq!(policy.chatgpt_base_url, None);
+    assert_eq!(policy.model_provider, None);
+    assert_eq!(policy.model_providers.unwrap()["company"].base_url, None);
+
+    let mdm = RequirementsLayerEntry::from_toml(
+        mdm_gateway().source,
+        "allowed_model_providers = []\n[gateway]\nbase_url = 'https://gateway.example'",
+    );
+    let policy = compose(vec![system, cloud, mdm]).unwrap().unwrap();
+    assert_eq!(
+        policy.chatgpt_base_url.as_deref(),
+        Some("https://local.example")
+    );
+    assert_eq!(policy.allowed_model_providers, Some(vec!["gateway".into()]));
+    assert_eq!(policy.model_provider.as_deref(), Some("gateway"));
 }
 
 #[test]
@@ -1258,6 +1344,10 @@ name = "X-Gateway-Authorization"
         let provider = &providers["gateway"];
         assert_eq!(provider.requires_openai_auth, requires_openai_auth);
         assert_eq!(
+            provider.usage_url.as_deref().map(String::as_str),
+            Some("https://gateway.example/v1/usage/me")
+        );
+        assert_eq!(
             provider.gateway_oauth.as_ref().unwrap().delivery(),
             &codex_model_provider_info::GatewayOAuthDelivery::Header {
                 name: "X-Gateway-Authorization".into(),
@@ -1283,6 +1373,19 @@ fn remote_requirements_cannot_enroll_or_reroute_gateway() {
         let err = compose(vec![mdm_gateway(), layer("remote", "Policy", contents)]).unwrap_err();
         assert!(err.to_string().contains(field), "{err}");
     }
+}
+
+#[test]
+fn gateway_accepts_loopback_http() {
+    let entry = RequirementsLayerEntry::from_toml(
+        mdm_gateway().source,
+        format!("[gateway]\nbase_url = 'http://127.0.0.1:8887'\n[gateway.auth]\n{GATEWAY_AUTH}"),
+    );
+    let policy = compose(vec![entry]).unwrap().unwrap();
+    assert_eq!(
+        policy.config_server.unwrap().base_url,
+        "http://127.0.0.1:8887"
+    );
 }
 
 #[test]

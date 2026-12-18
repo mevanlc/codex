@@ -1,9 +1,108 @@
 #![cfg(test)]
 
 use super::*;
+use codex_exec_server::CODEX_EXEC_SERVER_URL_ENV_VAR;
+use codex_login::CODEX_ACCESS_TOKEN_ENV_VAR;
+use codex_protocol::shell_environment::OPENAI_FEDERATION_RULE_ID_ENV_VAR;
 use codex_tui::DaemonUpdateSource;
+use predicates::str::contains;
 use pretty_assertions::assert_eq;
 use std::os::unix::fs::PermissionsExt;
+
+#[tokio::test]
+async fn package_update_runs_outside_the_project() -> anyhow::Result<()> {
+    const CHILD: &str = "CODEX_TEST_PACKAGE_UPDATE_CHILD";
+    if let Some(installer) = std::env::var_os(CHILD) {
+        let installer = PathBuf::from(installer);
+        let directory = installer.parent().expect("installer directory");
+        return update_cli_and_daemon(&CliConfigOverrides::default(), async {
+            run_fork_installer(&installer, directory)
+        })
+        .await;
+    }
+
+    let project = tempfile::tempdir()?;
+    let bin = tempfile::tempdir()?;
+    let installer = bin.path().join("fork-installer");
+    codex_utils_cargo_bin::write_executable(&installer, "#!/bin/sh\npwd -P > \"$0.cwd\"\n")?;
+    let mut command = assert_cmd::Command::new(std::env::current_exe()?);
+    command
+        .args([
+            "--exact",
+            "daemon_update_tests::package_update_runs_outside_the_project",
+            "--nocapture",
+        ])
+        .current_dir(project.path())
+        .env_clear()
+        .env("HOME", project.path())
+        .env("CODEX_HOME", project.path().join("missing"))
+        .env("TMPDIR", project.path())
+        .env("PATH", bin.path())
+        .env(CHILD, &installer);
+    command.assert().success();
+    command.env("CODEX_HOME", project.path()).assert().success();
+
+    let cwd = std::fs::read_to_string(bin.path().join("fork-installer.cwd"))?;
+    assert!(!std::path::Path::new(cwd.trim_end()).starts_with(project.path().canonicalize()?));
+
+    let root = project
+        .path()
+        .join(".local/share/mevanlc-codex/packages/app-server-daemon");
+    let release = "1.0.0-aarch64-apple-darwin";
+    let selected = root.join("releases").join(release);
+    std::fs::create_dir_all(selected.join("bin"))?;
+    std::fs::write(selected.join("bin/codex"), "")?;
+    std::fs::write(selected.join("codex-package.json"), "{}")?;
+    std::os::unix::fs::symlink(selected, root.join("current"))?;
+    command.assert().success().stderr(contains("pinned"));
+
+    std::fs::write(root.join("auto-update-version"), release)?;
+    let state = project.path().join("mevanlc/app-server-daemon");
+    std::fs::create_dir_all(&state)?;
+    let settings = state.join("settings.json");
+    std::fs::write(&settings, r#"{"updater":{"autoUpdateEnabled":false}}"#)?;
+    command
+        .assert()
+        .success()
+        .stderr(contains("automatic updates are disabled"));
+
+    std::fs::write(&settings, "{invalid")?;
+    for (key, value, reason) in [
+        (
+            CODEX_ACCESS_TOKEN_ENV_VAR,
+            "test",
+            "CODEX_ACCESS_TOKEN is set",
+        ),
+        (
+            CODEX_EXEC_SERVER_URL_ENV_VAR,
+            "none",
+            "CODEX_EXEC_SERVER_URL is set",
+        ),
+        (
+            OPENAI_FEDERATION_RULE_ID_ENV_VAR,
+            "rule-test",
+            "workload identity",
+        ),
+    ] {
+        command
+            .env(key, value)
+            .assert()
+            .success()
+            .stderr(contains(reason));
+        command.env_remove(key);
+    }
+
+    std::fs::remove_file(settings)?;
+    std::fs::write(project.path().join("config.toml"), "[invalid")?;
+    command
+        .assert()
+        .failure()
+        .stderr(contains("CLI update succeeded"))
+        .stderr(contains("codex app-server daemon update"))
+        .stderr(contains("/daemon"))
+        .stderr(contains("codex app-server daemon start"));
+    Ok(())
+}
 
 #[tokio::test]
 async fn daemon_handoff_uses_selected_executable_and_propagates_failure() -> anyhow::Result<()> {

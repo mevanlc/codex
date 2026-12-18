@@ -157,6 +157,8 @@ pub struct TuiGlobalKeymap {
     pub focus_sidebar_tabs: Option<KeybindingsSpec>,
     /// Hide the focused sidebar pane.
     pub hide_pane: Option<KeybindingsSpec>,
+    /// Hide Command Center and the sidebar with a key chord (default `leader o`).
+    pub hide_all_sidebars: Option<KeybindingsSpec>,
     /// Close the active sidebar tab.
     pub close_sidebar_tab: Option<KeybindingsSpec>,
     /// Switch to the previous sidebar tab.
@@ -219,6 +221,10 @@ pub struct TuiGlobalKeymap {
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq, Default, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct TuiChatKeymap {
+    /// Scroll the fullscreen chat up by one row.
+    pub scroll_up: Option<KeybindingsSpec>,
+    /// Scroll the fullscreen chat down by one row.
+    pub scroll_down: Option<KeybindingsSpec>,
     /// Open saved prompts and slash commands.
     pub open_presets: Option<KeybindingsSpec>,
     /// Start or stop a voice conversation.
@@ -369,6 +375,12 @@ pub struct TuiVimNormalKeymap {
     pub change_to_line_end: Option<KeybindingsSpec>,
     /// Yank the entire line (`Y`).
     pub yank_line: Option<KeybindingsSpec>,
+    /// Delete the character before the cursor (`X`).
+    pub delete_char_backward: Option<KeybindingsSpec>,
+    /// Change the current line and enter insert mode (`S`).
+    pub substitute_line: Option<KeybindingsSpec>,
+    /// Paste before cursor or above the current line (`P`).
+    pub paste_before: Option<KeybindingsSpec>,
     /// Paste after cursor (`p`).
     pub paste_after: Option<KeybindingsSpec>,
     /// Begin delete operator; next key selects motion (`d`).

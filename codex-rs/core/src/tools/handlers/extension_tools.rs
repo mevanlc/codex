@@ -22,6 +22,7 @@ use crate::session::turn_context::TurnContext;
 use crate::tools::context::ToolEnvironments;
 use crate::tools::context::ToolInvocation;
 use crate::tools::context::ToolPayload;
+use crate::tools::is_goal_tool;
 use crate::tools::lifecycle::extension_tool_call_source;
 use crate::tools::registry::CoreToolRuntime;
 use crate::tools::registry::ToolExecutor;
@@ -116,12 +117,6 @@ impl CoreToolRuntime for ExtensionToolAdapter {
 
     fn is_builtin_control_tool(&self) -> bool {
         let tool_name = self.0.tool_name();
-        if tool_name.is_default_namespace() {
-            return matches!(
-                tool_name.name.as_str(),
-                "get_goal" | "create_goal" | "update_goal"
-            );
-        }
         matches!(
             (tool_name.namespace.as_deref(), tool_name.name.as_str()),
             (
@@ -135,7 +130,7 @@ impl CoreToolRuntime for ExtensionToolAdapter {
                 Some("history"),
                 "list_windows" | "list_items" | "read_item" | "search_contents"
             )
-        )
+        ) || is_goal_tool(&tool_name)
     }
 
     fn with_updated_hook_input(
@@ -242,6 +237,7 @@ async fn to_extension_call<'a>(
     });
     let settings = &invocation.step_context.settings;
     let codex_turn_metadata = invocation
+        .step_context
         .turn
         .turn_metadata_state
         .current_meta_value_for_extension_request(ExecutionMetadata::from_settings(
@@ -249,7 +245,7 @@ async fn to_extension_call<'a>(
         ))
         .and_then(|metadata| to_ascii_json_string(&metadata).ok());
     ExtensionToolCall {
-        turn_id: invocation.turn.sub_id.clone(),
+        turn_id: invocation.step_context.turn.sub_id.clone(),
         call_id: invocation.call_id.to_string(),
         tool_name: invocation.tool_name.clone(),
         model: settings.model_info.slug.clone(),
@@ -259,10 +255,10 @@ async fn to_extension_call<'a>(
         conversation_history,
         turn_item_emitter: Arc::new(CoreTurnItemEmitter {
             session: Arc::downgrade(&invocation.session),
-            turn: Arc::downgrade(&invocation.turn),
+            turn: Arc::downgrade(&invocation.step_context.turn),
         }),
         attachment_store: Arc::clone(&invocation.session.services.image_store),
-        ephemeral: invocation.turn.config.ephemeral,
+        ephemeral: invocation.step_context.turn.config.ephemeral,
         environments,
         payload: invocation.payload.clone(),
     }
@@ -422,12 +418,15 @@ mod tests {
     #[tokio::test]
     async fn exposes_generic_hook_payloads() {
         let handler = ExtensionToolAdapter::new(Arc::new(StubExtensionExecutor));
-        let (session, turn) = crate::session::tests::make_session_and_context().await;
+        let (session, turn) =
+            crate::session::tests::make_session_and_context_with_post_tool_use_hook(
+                "^extension_echo$",
+            )
+            .await;
         let turn = Arc::new(turn);
         let invocation = ToolInvocation {
             session: session.into(),
             step_context: StepContext::for_test(Arc::clone(&turn)),
-            turn,
             cancellation_token: tokio_util::sync::CancellationToken::new(),
             tracker: Arc::new(tokio::sync::Mutex::new(TurnDiffTracker::new())),
             call_id: "call-extension".into(),
@@ -524,10 +523,10 @@ mod tests {
         let model_info = Arc::make_mut(&mut settings.model_info);
         model_info.node_repl_disabled = !turn.model_info().node_repl_disabled;
         let node_repl_disabled = model_info.node_repl_disabled;
+        drop(turn);
         let invocation = ToolInvocation {
             session,
             step_context,
-            turn,
             cancellation_token: tokio_util::sync::CancellationToken::new(),
             tracker: Arc::new(tokio::sync::Mutex::new(TurnDiffTracker::new())),
             call_id: "call-extension".into(),

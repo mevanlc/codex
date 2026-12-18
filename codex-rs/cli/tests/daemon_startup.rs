@@ -18,6 +18,12 @@ async fn auto_daemon_start_attaches_to_shared_server() -> Result<()> {
 
 #[tokio::test]
 #[cfg(unix)]
+async fn terminal_resume_reports_the_native_executable_and_clears_on_quit() -> Result<()> {
+    daemon_startup("restore").await
+}
+
+#[tokio::test]
+#[cfg(unix)]
 async fn agents_can_offer_restart_for_managed_daemon() -> Result<()> {
     daemon_startup("agents").await
 }
@@ -97,6 +103,26 @@ async fn stopped_daemon_requires_confirmation_to_disable_persisted_features() ->
 #[tokio::test]
 async fn daemon_exclusion_survives_resume_picker() -> Result<()> {
     daemon_startup("resume").await
+}
+
+#[tokio::test]
+async fn missing_resume_prints_the_migration_hint_once_before_the_error() -> Result<()> {
+    daemon_startup("missing-resume").await
+}
+
+#[tokio::test]
+async fn database_recovery_prints_the_migration_hint_once_across_attempts() -> Result<()> {
+    daemon_startup("db-recovery").await
+}
+
+#[tokio::test]
+async fn add_dir_failure_prints_the_migration_hint_once_before_exiting() -> Result<()> {
+    daemon_startup("invalid-add-dir").await
+}
+
+#[tokio::test]
+async fn resume_picker_escape_preserves_approve_for_me() -> Result<()> {
+    daemon_startup("resume-fresh").await
 }
 
 #[tokio::test]
@@ -203,6 +229,7 @@ async fn daemon_startup(command: &str) -> Result<()> {
             .success(),
         "failed to prepare CLI test executable"
     );
+    let mismatch = command.starts_with("mismatch-");
     let bedrock_onboarding = matches!(command, "bedrock" | "bedrock-running");
     let trust_restart = matches!(command, "agents-trust-restart" | "startup-trust-restart");
     if trust_restart {
@@ -265,6 +292,13 @@ model_provider = "local"
 model_providers.local = {{ name = "local", base_url = "{}/v1", wire_api = "responses" }}"#,
                     model.uri(),
                 )
+            } else if command == "restore" {
+                // Bazel may stage the native executable inside the default temporary write grant.
+                "default_permissions=\":read-only\"\ntui.status_line=[\"model\",\"thread-id\",\"thread-name\"]".to_string()
+            } else if matches!(command, "start" | "resume-fresh")
+                || (mismatch && command != "mismatch-cancel")
+            {
+                "tui.status_line = ['model', 'thread-id']".to_string()
             } else if bedrock_onboarding {
                 "features.gcp_setup_wizard=false\nfeatures.gateway_setup_wizard=false".to_string()
             } else {
@@ -280,7 +314,6 @@ model_providers.local = {{ name = "local", base_url = "{}/v1", wire_api = "respo
             },
         ),
     )?;
-    let mismatch = command.starts_with("mismatch-");
     let persisted = command == "mismatch-disable-persisted";
     let disabling = matches!(command, "mismatch-disable" | "mismatch-disable-persisted");
     let restart = command == "mismatch-restart" || disabling;
@@ -304,17 +337,39 @@ model_providers.local = {{ name = "local", base_url = "{}/v1", wire_api = "respo
     ] {
         env.remove(key);
     }
+    // Keep the restore case on the default home, including a symlinked ~/.codex.
+    #[cfg(unix)]
+    let user_home = tempfile::tempdir()?;
+    #[cfg(unix)]
+    if command == "restore" {
+        std::os::unix::fs::symlink(home.path(), user_home.path().join(".codex"))?;
+        env.insert("HOME".into(), user_home.path().display().to_string());
+        // A project first on PATH must not redirect the absolute resume command.
+        let path = env.entry("PATH".into()).or_default();
+        *path = format!("{}:{path}", workspace_path.display());
+    }
     env.insert("CODEX_HOME".into(), home.path().display().to_string());
     env.insert(
         "CODEX_SQLITE_HOME".into(),
         home.path().display().to_string(),
     );
     env.insert("TERM".into(), "xterm-256color".into());
+    env.remove("OSC7577_TOKEN");
+    let token = "test-pane-token-0123456789";
+    if matches!(command, "restore" | "resume") {
+        env.retain(|key, _| {
+            !key.starts_with("TMUX")
+                && !key.starts_with("ZELLIJ")
+                && !matches!(key.as_str(), "STY" | "SSH_TTY" | "SSH_CONNECTION")
+        });
+        env.insert("OSC7577_TOKEN".into(), token.into());
+    }
     let mut args = vec!["--no-alt-screen".to_string()];
     let mut steps: VecDeque<(&str, &[u8])> = VecDeque::new();
     if matches!(
         command,
         "start"
+            | "restore"
             | "agents"
             | "agents-no-daemon"
             | "agents-untrusted"
@@ -381,11 +436,32 @@ model_providers.local = {{ name = "local", base_url = "{}/v1", wire_api = "respo
         } else {
             None
         };
-        let expected = if command == "start" {
+        let expected = if command == "restore" {
+            "GPT-5.6-Terra"
+        } else if matches!(command, "missing-resume" | "db-recovery") {
+            if command == "db-recovery" {
+                let sqlite = codex_state::SqliteConfig::new_for_testing(
+                    home.path().to_path_buf().try_into()?,
+                );
+                fs::write(sqlite.state_db_path(), b"not a SQLite database")?;
+                steps.push_back(("PressEntertocontinue.", b"\r"));
+            }
+            let missing_id = "00000000-0000-0000-0000-000000000001";
+            args.extend(["-c", "log_dir=logs", "resume", missing_id].map(str::to_owned));
+            "NosavedsessionfoundwithID"
+        } else if command == "invalid-add-dir" {
+            args.extend(["--config", "log_dir=logs", "--sandbox", "read-only", "--add-dir", "."].map(str::to_owned));
+            "Erroraddingdirectories:"
+        } else if command == "start" {
             args.extend(["--search".into(), "--approve-for-me".into()]);
-            // The draft header is visible before the session's command composer is ready.
             steps.push_back(("GPT-5.6-Terra", b"/status\r"));
             "Server:Localbackgroundserver"
+        } else if command == "resume-fresh" {
+            args.extend(["--sandbox", "read-only", "resume", "--approve-for-me", "--add-dir", ".", "--strict-config"].map(String::from));
+            steps.push_back(("Nosessionsyet", b"\x1b"));
+            steps.push_back(("GPT-5.6-Terra", b"/status\r"));
+            steps.push_back(("Sessionstatus", b"\x1b[C"));
+            "Approveforme"
         } else if custom_oss {
             args.extend(["--oss".into(), "-m".into(), "gpt-5.6-terra".into()]);
             if command == "oss-custom-cli" {
@@ -565,6 +641,10 @@ model_providers.local = {{ name = "local", base_url = "{}/v1", wire_api = "respo
                 let Some(bytes) = bytes else { break };
                 output.push_str(&String::from_utf8_lossy(&bytes));
                 screen.process(&bytes);
+                if command == "resume" {
+                    // The picker requires --strict-config, which a plain restore would drop.
+                    ensure!(!output.contains("\x1b]7577;"));
+                }
                 for (query, reply) in &mut queries {
                     if !query.is_empty() && output.contains(*query) {
                         writer.send(reply.to_vec()).await?;
@@ -589,23 +669,30 @@ model_providers.local = {{ name = "local", base_url = "{}/v1", wire_api = "respo
                 if let Some((ready, input)) = steps.front()
                     && text.contains(ready)
                 {
+                    if command == "db-recovery" {
+                        ensure!(
+                            text.matches("-c/--configisdeprecatedforlog_dir.").count() == 1,
+                            "expected one hint before the recovery prompt: {text}"
+                        );
+                    }
                     if command == "agents-untrusted" && *ready == "Notasksyet" {
                         initial_agents_screen = screen.screen().contents();
                         if !initial_agents_screen.contains("n new") {
                             continue;
                         }
                     }
+                    // The model is visible before the thread attaches. Attachment dismisses
+                    // an open status panel, so wait for the thread ID in the footer.
+                    if (*ready == "test-model" || *input == b"/status\r")
+                        && !screen.screen().contents().split_whitespace().any(|part| {
+                            codex_protocol::ThreadId::from_string(part).is_ok()
+                        })
+                    {
+                        continue;
+                    }
                     if command == "discovered" {
                         if *ready == "Restartbackgroundserver?" {
                             existing_daemon = Some(fs::read(&pid_file)?);
-                        } else if *ready == "test-model" {
-                            // The header renders before thread/start completes. Wait for the
-                            // live status line to confirm there is a session to reconnect.
-                            if !screen.screen().contents().split_whitespace().any(|part| {
-                                codex_protocol::ThreadId::from_string(part).is_ok()
-                            }) {
-                                continue;
-                            }
                         }
                         // A replacement PID can appear before the TUI observes the disconnect.
                         // Wait for reconnect to clear/rebuild the transcript, so the old
@@ -647,6 +734,22 @@ model_providers.local = {{ name = "local", base_url = "{}/v1", wire_api = "respo
                     steps.pop_front();
                     output.clear();
                 } else if steps.is_empty() && text.contains(expected) {
+                    if command == "db-recovery" {
+                        // The raw output starts over when we answer the recovery prompt.
+                        ensure!(
+                            !output.contains("-c/--config"),
+                            "repeated hint after recovery: {text}"
+                        );
+                    }
+                    if matches!(command, "missing-resume" | "invalid-add-dir") {
+                        let hint = "-c/--configisdeprecatedforlog_dir.";
+                        ensure!(
+                            text.matches(hint).count() == 1
+                                && text.split_once(expected).is_some_and(|(before, _)| before.contains(hint)),
+                            "expected one migration hint before the {command} error: {}",
+                            screen.screen().contents()
+                        );
+                    }
                     if trust_restart {
                         let config = fs::read_to_string(home.path().join("config.toml"))?;
                         ensure!(!config.contains("trust_level"), "restart must not grant trust");
@@ -658,6 +761,8 @@ model_providers.local = {{ name = "local", base_url = "{}/v1", wire_api = "respo
                         )
                         .replace(&*workspace_path.to_string_lossy(), "[WORKSPACE]")
                         .replace(&*home.path().to_string_lossy(), "[CODEX_HOME]")
+                        .replace("⌃g", "^g")
+                        .replace("ctrl+g", "^g")
                         .replace("     tab/⇧tab filter", "tab/shift+tab filter");
                         let transition = transition.lines().map(str::trim_end).collect::<Vec<_>>().join("\n");
                         let snapshot = codex_utils_cargo_bin::find_resource!(
@@ -689,6 +794,42 @@ model_providers.local = {{ name = "local", base_url = "{}/v1", wire_api = "respo
                     } else if command == "start" {
                         ensure!(text.contains("Server:Localbackgroundserver"));
                         ensure!(home.path().join("app-server-daemon/daemon.pid").exists());
+                    } else if command == "restore" {
+                        use base64::{Engine, engine::general_purpose::STANDARD};
+                        use sha2::Digest;
+                        // A provisional composer can show the model before the thread exists.
+                        let status = screen.screen().contents();
+                        let Some(id) = status.split_whitespace().find(|s| codex_protocol::ThreadId::from_string(s).is_ok()) else {
+                            continue;
+                        };
+                        ensure!(pid_file.exists());
+                        let executable = codex.to_str().context("executable is not UTF-8")?;
+                        let argv = [executable, "resume", id].map(|arg| STANDARD.encode(arg)).join(",");
+                        let cwd = STANDARD.encode(workspace_path.to_str().context("workspace path is not UTF-8")?);
+                        let restore = format!("argv={argv}:cwd={cwd}");
+                        // Renaming a draft saves it. Its pane can then restore it until /quit.
+                        for (input, action) in [("/rename saved-chat\r", restore.as_str()), ("/quit\r", "clear=1")] {
+                            writer.send(input.as_bytes().to_vec()).await?;
+                            loop {
+                                if let Some((_, tail)) = output.split_once("\x1b]7577;")
+                                    && let Some((frame, _)) = tail.split_once("\x1b\\")
+                                {
+                                    let (body, mac) = frame.rsplit_once(":mac=").context("missing MAC")?;
+                                    let digest = sha2::Sha256::digest(format!("{body}:{token}"));
+                                    ensure!(mac == format!("{digest:x}"), "invalid signature");
+                                    let (owner, time) = body.split_once(":time=").context("missing time")?;
+                                    ensure!(owner.strip_prefix("pid=").context("missing PID")?.parse::<u32>()? > 0);
+                                    let (time, actual) = time.split_once(':').context("missing action")?;
+                                    ensure!(chrono::Utc::now().timestamp().abs_diff(time.parse::<i64>()?) <= 60);
+                                    ensure!(actual == action, "expected {action}, got {actual}");
+                                    output.clear();
+                                    break;
+                                }
+                                let bytes = stdout.recv().await.context("missing restore report")?;
+                                screen.process(&bytes);
+                                output.push_str(&String::from_utf8_lossy(&bytes));
+                            }
+                        }
                     } else if command == "oss-custom-config" {
                         ensure!(!pid_file.exists(), "custom provider started a daemon");
                     } else if command == "discovered" {
@@ -720,9 +861,13 @@ model_providers.local = {{ name = "local", base_url = "{}/v1", wire_api = "respo
             )
         })
         .await;
-        if command == "mismatch-cancel" && matches!(result, Ok(Ok(()))) {
+        if matches!(
+            command,
+            "restore" | "mismatch-cancel" | "missing-resume" | "db-recovery" | "invalid-add-dir"
+        ) && matches!(result, Ok(Ok(())))
+        {
             let status = tokio::time::timeout(Duration::from_secs(/*secs*/ 5), exit).await??;
-            ensure!(status != 0, "incompatible daemon launch must fail");
+            ensure!((status == 0) == (command == "restore"), "{command} exited with {status}");
         }
         Ok::<_, anyhow::Error>((
             session,

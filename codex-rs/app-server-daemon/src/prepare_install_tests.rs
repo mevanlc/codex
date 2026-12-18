@@ -16,7 +16,7 @@ fn daemon(home: &std::path::Path) -> crate::Daemon {
     crate::Daemon {
         codex_home: home.to_path_buf(),
         package_root: root.clone(),
-        log_diagnostics: false,
+        caller: crate::Caller::LifecycleCommand,
         socket_path: state.join("app-server.sock"),
         pid_file: state.join("app-server.pid"),
         update_pid_file: state.join("app-server-updater.pid"),

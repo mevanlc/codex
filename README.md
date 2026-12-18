@@ -150,8 +150,9 @@ installation and daemon. On Android the daemon can share loaded sessions across
 clients, but Android may stop background processes; embedded mode needs fewer
 persistent processes.
 
-`codex update` updates the CLI from **mevanlc/codex**. Daemon updates also use the
-fork installer and retain their own auto-update preference. Explicit version
+`codex update` updates the CLI from **mevanlc/codex** and checks for an update to
+an eligible managed daemon. Daemon updates also use the fork installer and retain
+their own auto-update preference. Explicit version
 pins do not auto-update; `codex app-server daemon update` explicitly returns the
 daemon to the latest fork channel. `codex app-server daemon update --from-cli
 --yes` selects and pins this CLI's package instead. Only daemon updates restart

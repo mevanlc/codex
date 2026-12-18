@@ -111,7 +111,8 @@ fn passive_hints_never_keeps_controls_and_warnings_available() {
     composer.handle_key_event(KeyCode::Left.into());
     assert!(matches!(
         events.try_recv(),
-        Ok(crate::app_event::AppEvent::OpenAgentsOverview)
+        Ok(crate::app_event::AppEvent::OpenAgentsOverviewFromKey(key))
+            if key == key_hint::plain(KeyCode::Left)
     ));
     composer.handle_key_event(KeyCode::Char('?').into());
     assert!(composer.shortcut_overlay_visible());
@@ -287,7 +288,7 @@ fn extension_uses_the_full_width_after_resize() {
     for fullscreen in [false, true] {
         for (width, mode, expected_rows) in [
             (16, None, 1),
-            (15, None, if fullscreen { 2 } else { 1 }),
+            (15, None, if fullscreen { 3 } else { 1 }),
             (16, None, 1),
             (27, Some(CollaborationModeIndicator::Plan), 1),
             (19, Some(CollaborationModeIndicator::Plan), 1),
@@ -301,6 +302,10 @@ fn extension_uses_the_full_width_after_resize() {
             let height = composer.desired_height_with_options(width, options);
             let (buffer, rows) = render_status(&composer, Rect::new(0, 0, width, height), options);
             assert_eq!(rows.len(), expected_rows);
+            if expected_rows == 3 {
+                assert_eq!(rows[1], "");
+                assert!(rows[2].contains(&linked_number));
+            }
             for row in &rows {
                 assert_eq!(*row, strip_osc8(row).replace("12345", &linked_number));
             }
@@ -314,7 +319,17 @@ fn extension_uses_the_full_width_after_resize() {
 #[test]
 fn provider_status_and_hints_use_separate_rows() {
     let mut composer = composer();
-    let tree: crate::ui_tree::UiTree = r#"{"type":"row","props":{"wrap":"wrap","gap":2},"children":[{"type":"bold","children":["codex-internal"]},"feat/statusline","Build 1042","128 tests passed","Deploy ready"]}"#.parse().unwrap();
+    let tree: crate::ui_tree::UiTree = r#"{
+        "type":"row", "props":{"wrap":"wrap","gap":2}, "children":[
+            {"type":"bold","children":["codex-internal"]},
+            {"type":"text","children":["feat/statusline"]},
+            {"type":"text","children":["Build 1042"]},
+            {"type":"text","children":["128 tests passed"]},
+            {"type":"text","children":["Deploy ready"]}
+        ]
+    }"#
+    .parse()
+    .unwrap();
     composer.set_status_line(Some(tree.into()));
     composer.set_collaboration_modes_enabled(/*enabled*/ true);
     composer.set_collaboration_mode_indicator(Some(CollaborationModeIndicator::Plan));
@@ -533,6 +548,7 @@ fn thumbnails_fit_in_space_left_by_input_and_footer() {
     composer.set_collaboration_mode_indicator(Some(CollaborationModeIndicator::Plan));
     let previews = crate::transcript_image::composer::ComposerImages::for_terminal(
         crate::pets::ImageProtocol::Kitty,
+        /*cell_size*/ None,
         /*previous*/ None,
         &crate::tui::FrameRequester::test_dummy(),
     )
@@ -1182,6 +1198,42 @@ fn active_side_action_keeps_the_existing_hint_row() {
 }
 
 #[test]
+fn saved_side_shortcuts_follow_input_availability() {
+    let mut composer = composer();
+    composer.set_side_conversation_active(/*active*/ true);
+    let saved = "Side 1/1 from main · ctrl+/ to cycle · ctrl+c to stop & leave";
+    composer.set_side_conversation_context_label(Some(saved.to_string()));
+    composer.set_restricted_input_mode(Some(RestrictedInputMode::Disconnected));
+    composer.set_footer_hint_override(Some(vec![("ctrl+c".into(), "quit".into())]));
+    let (text, _) = render(&composer, /*width*/ 120, /*footer*/ None);
+    assert!(text.contains("quit"));
+    assert!(text.contains("Side 1/1 from main"));
+    assert!(!text.contains("to cycle"));
+    assert!(!text.contains("stop & leave"));
+
+    composer.set_restricted_input_mode(/*mode*/ None);
+    composer.set_footer_hint_override(Some(vec![("Connecting to Cloud…".into(), String::new())]));
+    let (text, _) = render(&composer, /*width*/ 120, /*footer*/ None);
+    assert!(text.contains("Side 1/1 from main"));
+    assert!(!text.contains("to cycle"));
+    assert!(!text.contains("stop & leave"));
+
+    composer.set_footer_hint_override(/*items*/ None);
+    composer.set_restricted_input_mode(Some(RestrictedInputMode::UnavailableThread));
+    let (text, _) = render(&composer, /*width*/ 120, /*footer*/ None);
+    assert!(text.contains(saved));
+
+    composer.set_restricted_input_mode(/*mode*/ None);
+    composer.set_disable_paste_burst(/*disabled*/ false);
+    let now = std::time::Instant::now();
+    composer.handle_input_basic_with_time(KeyCode::Char('x').into(), now);
+    assert!(composer.prepare_typing_preview(now));
+    let (text, _) = render(&composer, /*width*/ 120, /*footer*/ None);
+    assert!(text.contains("to cycle"));
+    assert!(!text.contains("stop & leave"));
+}
+
+#[test]
 fn oversized_goal_yields_to_an_eligible_whole_hint_with_status_disabled() {
     let mut composer = composer();
     composer.set_status_line_enabled(/*enabled*/ false);
@@ -1223,7 +1275,13 @@ fn shortcut_help_stays_above_the_prompt_and_bottom_status() {
         (80, Some(12), 0, None),
     ] {
         if height == Some(24) {
-            assert!(composer.handle_shortcut_view_key(KeyCode::Tab.into()));
+            assert_eq!(
+                composer.handle_shortcut_guide_event(
+                    &crate::tui::TuiEvent::Key(KeyCode::Tab.into()),
+                    /*guide_owns_input*/ true,
+                ),
+                (true, true)
+            );
         }
         let (text, cursor) = render_with_height(&composer, width, /*footer*/ None, height);
         let rows: Vec<_> = text.lines().collect();
