@@ -101,7 +101,8 @@ impl<'a> SlashInput<'a> {
             return None;
         }
         let command = self.command(name)?;
-        if command.supports_inline_args()
+        // The short quit alias must occupy the whole draft.
+        if (command.supports_inline_args() || name == "q")
             && parse_slash_name(text).is_some_and(|(_, full_rest, _)| !full_rest.is_empty())
         {
             return None;

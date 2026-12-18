@@ -220,10 +220,10 @@ async fn lost_mutation_reply_preserves_work_without_resubmitting() -> Result<()>
             AppRunControl::Exit(ExitReason::UserRequested)
         ));
     }
-    for command in ["/exit", "/quit", "/q"] {
+    for command in ["/exit", "/quit", "/q", "/qu"] {
         app.chat_widget
             .restore_user_message_to_composer(command.into());
-        if command == "/q" {
+        if command == "/qu" {
             app.handle_tui_event(&mut tui, &mut session, TuiEvent::Key(KeyCode::Enter.into()))
                 .await?;
             assert!(

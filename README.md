@@ -18,6 +18,7 @@ This fork maintains a build of Codex CLI that runs natively on Android via [Term
 - **`[tui].passive_hints`** — show composer navigation hints once per CLI launch, always, automatically, or never
 - **File mention settings** — optionally preserve the `@` prefix and complete explicit paths
 - **Shell invocation modes** — press Tab in `!` mode to cycle normal execution, agent follow-up, and managed background execution
+- **Quick quit** — type `/q` and press Enter to quit Codex
 - **`--x-no-mcp`** — disable every MCP server and orchestrator MCP access for one invocation
 - **Retractable steer messages** — pull a still-pending steer back into the composer; backed by a new `turn/retract` app-server method
 - **Context usage on resume and fork** — restore the saved context fullness before the next turn, including paginated forks and turns that crossed a compaction checkpoint with their identity saved only in the following turn context

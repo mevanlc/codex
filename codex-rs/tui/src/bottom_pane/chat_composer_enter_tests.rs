@@ -1,4 +1,4 @@
-//! Enter must expire paste detection even when no UI flush tick has run.
+//! Enter dispatches slash commands and expires paste detection without a UI flush tick.
 
 use std::time::Duration;
 use std::time::Instant;
@@ -11,6 +11,31 @@ use pretty_assertions::assert_eq;
 use super::InputResult;
 use super::tests::new_test_composer;
 use super::tests::snapshot_composer_state_with_width;
+use crate::bottom_pane::paste_burst::PasteBurst;
+use crate::slash_command::SlashCommand;
+
+#[tokio::test(start_paused = true)]
+async fn standalone_quit_alias_dispatches_on_enter() {
+    let (mut composer, _rx) = new_test_composer();
+    for ch in "/q".chars() {
+        composer.handle_key_event(KeyCode::Char(ch).into());
+        tokio::time::advance(PasteBurst::recommended_flush_delay()).await;
+    }
+    assert_eq!(
+        composer.handle_key_event(KeyCode::Enter.into()).0,
+        InputResult::Command(SlashCommand::Quit)
+    );
+
+    let draft = "/q\nkeep typing";
+    composer.handle_paste(draft.to_owned());
+    assert_eq!(
+        composer.handle_key_event(KeyCode::Enter.into()).0,
+        InputResult::Submitted {
+            text: draft.to_owned(),
+            text_elements: Vec::new(),
+        }
+    );
+}
 
 #[test]
 fn enter_expires_paste_state_without_a_ui_tick() {

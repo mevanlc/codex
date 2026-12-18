@@ -106,6 +106,7 @@
 //! Slash-command dismissal is tracked separately. Pressing `Esc` while the command popup is active
 //! records the first-line `/name` token and keeps the popup closed while that token is unchanged.
 //! Editing the command token clears the dismissal and allows the popup to reopen.
+//! A standalone `/q` skips completion and submits as `/quit`, including when disconnected.
 //! Slash argument completion revalidates the live token before Tab replaces it; restricted
 //! command dispatch dismisses completion immediately when it clears the draft.
 //!
@@ -4354,7 +4355,8 @@ impl ChatComposer {
         }
         self.popups.dismissed_command_token = None;
 
-        if !allow {
+        // Let the standalone quit alias submit directly instead of opening a prefix match.
+        if !allow || text.trim_end() == "/q" {
             if matches!(self.popups.active, ActivePopup::Command(_)) {
                 self.popups.active = ActivePopup::None;
             }
@@ -4369,7 +4371,7 @@ impl ChatComposer {
             .flatten();
         let disconnected =
             self.popups.restricted_input_mode == Some(RestrictedInputMode::Disconnected);
-        // Completing `/q` offline must not erase the rest of a draft like `/question`.
+        // Offline completion requires the filter to cover the whole draft.
         let is_editing_slash_command_name = caret_on_first_line
             && (!disconnected || command_filter_text.as_deref() == Some(text.trim_end()))
             && self

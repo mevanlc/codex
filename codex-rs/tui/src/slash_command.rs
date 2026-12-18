@@ -72,6 +72,7 @@ pub enum SlashCommand {
     Apps,
     Plugins,
     Logout,
+    #[strum(to_string = "quit", serialize = "q")]
     Quit,
     Exit,
     Feedback,
