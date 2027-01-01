@@ -84,11 +84,11 @@ jobs:
             target: aarch64-unknown-linux-musl
             archive: codex-aarch64-unknown-linux-musl.tar.zst
           - label: macOS amd64
-            runner: macos-15-intel
+            runner: macos-26-intel
             target: x86_64-apple-darwin
             archive: codex-x86_64-apple-darwin.tar.zst
           - label: macOS arm64
-            runner: macos-15
+            runner: macos-26
             target: aarch64-apple-darwin
             archive: codex-aarch64-apple-darwin.tar.zst
     steps:

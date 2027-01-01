@@ -405,8 +405,8 @@ Android builds require Rust 1.98 or newer for working `File::lock` and
 | --------------- | ------ | ----------------------------------------------------- |
 | Linux amd64     | Active | GitHub-hosted `ubuntu-24.04`                          |
 | Linux arm64     | Active | GitHub-hosted `ubuntu-24.04-arm`                      |
-| macOS amd64     | Active | GitHub-hosted `macos-15-intel`                        |
-| macOS arm64     | Active | GitHub-hosted `macos-15`                              |
+| macOS amd64     | Active | GitHub-hosted `macos-26-intel`                        |
+| macOS arm64     | Active | GitHub-hosted `macos-26`                              |
 | Windows amd64   | Active | GitHub-hosted `windows-2022`                          |
 | Windows arm64   | Active | GitHub-hosted `windows-11-arm`                        |
 | Android aarch64 | Active | Self-hosted A1 runner (`self-hosted`, `Linux`, `ARM64`) |
